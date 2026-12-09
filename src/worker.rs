@@ -59,11 +59,13 @@ pub struct PageSet {
     pub height: u16,
 }
 
-/// One table-of-contents chapter; `start_page` is 1-based.
+/// One table-of-contents chapter; `start_page` is 1-based and
+/// `depth` is the TOC nesting level (0 = top level).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocChapter {
     pub title: String,
     pub start_page: u16,
+    pub depth: u8,
 }
 
 /// Page encoding quality: 1-bit XTC or 2-bit XTCH.
@@ -642,6 +644,7 @@ fn run_conversion(
         .map(|e| TocChapter {
             title: e.title,
             start_page: e.start_page.saturating_add(1),
+            depth: e.depth,
         })
         .collect();
     emit(

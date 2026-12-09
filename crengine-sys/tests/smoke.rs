@@ -37,8 +37,14 @@ fn reads_metadata_and_toc() {
         let title = std::ffi::CStr::from_ptr(title.as_ptr()).to_str().unwrap();
         assert_eq!(title, "Fixture Book");
         let mut pages = [0i32; 32];
+        let mut depths = [0u8; 32];
         let mut titles = vec![0u8; 32 * 128];
-        let n = xtc_book_toc(book, titles.as_mut_ptr() as *mut i8, 128, pages.as_mut_ptr(), 32);
+        let n = xtc_book_toc(book, titles.as_mut_ptr() as *mut i8, 128, pages.as_mut_ptr(), depths.as_mut_ptr(), 32);
+        assert_eq!(n, 2);
+        // mini.epub's NCX is flat: both entries are top-level.
+        assert_eq!([depths[0], depths[1]], [0, 0]);
+        // NULL depths are tolerated (depths simply not written).
+        let n = xtc_book_toc(book, titles.as_mut_ptr() as *mut i8, 128, pages.as_mut_ptr(), std::ptr::null_mut(), 32);
         assert_eq!(n, 2);
         xtc_book_close(book);
     }

@@ -1200,25 +1200,28 @@ impl App {
                         ui.heading("Contents");
                         let count = self.display_page_count();
                         // Need owned data: the closure borrows self mutably.
-                        let toc: Vec<(String, usize)> = self
+                        let toc: Vec<(String, usize, u8)> = self
                             .toc
                             .iter()
-                            .map(|c| (c.title.clone(), c.start_page as usize))
+                            .map(|c| (c.title.clone(), c.start_page as usize, c.depth))
                             .collect();
                         let mut jump_to: Option<usize> = None;
                         egui::ScrollArea::vertical()
                             .max_height(160.0)
                             .id_salt("toc")
                             .show(ui, |ui| {
-                                for (title, start_page) in &toc {
+                                for (title, start_page, depth) in &toc {
                                     // TOC start pages are 1-based.
                                     let label = format!("{} (p. {})", title, start_page);
-                                    if ui.selectable_label(false, label).clicked()
-                                        && *start_page > 0
-                                        && *start_page <= count.max(1)
-                                    {
-                                        jump_to = Some(start_page - 1);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(toc_indent(*depth));
+                                        if ui.selectable_label(false, label).clicked()
+                                            && *start_page > 0
+                                            && *start_page <= count.max(1)
+                                        {
+                                            jump_to = Some(start_page - 1);
+                                        }
+                                    });
                                 }
                             });
                         if let Some(page) = jump_to {
@@ -1479,6 +1482,13 @@ fn parse_page_jump(text: &str, page_count: usize) -> Option<usize> {
     Some((n - 1).min(page_count - 1))
 }
 
+/// Contents indentation for a TOC nesting `depth` (0 = top level):
+/// a base padding plus a fixed step per level, matching rho.sh's
+/// nested-TOC rendering.
+fn toc_indent(depth: u8) -> f32 {
+    12.0 + f32::from(depth) * 15.0
+}
+
 /// Empty/whitespace-only text becomes `None` (fall back to book data).
 fn nonempty(text: String) -> Option<String> {
     if text.trim().is_empty() {
@@ -1634,6 +1644,7 @@ mod tests {
         let chapter = |title: &str| TocChapter {
             title: title.to_string(),
             start_page: 1,
+            depth: 0,
         };
         let mut app = App::new();
         app.metadata = Some(meta("Old"));
@@ -1702,6 +1713,14 @@ mod tests {
         }
         // Returning to Default after the tour reproduces it exactly.
         assert_eq!(render(&mut e, ""), default);
+    }
+
+    #[test]
+    fn toc_indent_grows_with_depth() {
+        assert_eq!(toc_indent(0), 12.0);
+        assert_eq!(toc_indent(1), 27.0);
+        assert_eq!(toc_indent(2), 42.0);
+        assert_eq!(toc_indent(3), 57.0);
     }
 
     #[test]

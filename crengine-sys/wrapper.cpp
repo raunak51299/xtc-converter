@@ -32,6 +32,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -270,14 +271,21 @@ struct ImageRectCollector : public ldomNodeCallback {
     }
 };
 
-void collectToc(LVTocItem* item, bool show_cover, std::vector<std::pair<std::string, int>>& out) {
+void collectToc(LVTocItem* item, bool show_cover,
+                std::vector<std::tuple<std::string, int, int>>& out) {
     if (!item) {
         return;
     }
     if (item->getLevel() > 0) {
         std::string name = UnicodeToUtf8(item->getName()).c_str();
         int page = item->getPage() + (show_cover ? 1 : 0);
-        out.emplace_back(name, page);
+        // getLevel: 0 == root (skipped above), 1 == top level, so the
+        // UI depth is level - 1 (top-level entries indent by 0).
+        int depth = item->getLevel() - 1;
+        if (depth < 0) {
+            depth = 0;
+        }
+        out.emplace_back(name, page, depth);
     }
     for (int i = 0; i < item->getChildCount(); i++) {
         collectToc(item->getChild(i), show_cover, out);
@@ -740,7 +748,8 @@ int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capaci
     return n;
 }
 
-int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages, int capacity) {
+int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages,
+                 unsigned char* depths, int capacity) {
     if (!book || capacity <= 0) {
         return 0;
     }
@@ -755,21 +764,26 @@ int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages
         return 0;
     }
     b->view->updatePageNumbers(toc);
-    std::vector<std::pair<std::string, int>> entries;
+    std::vector<std::tuple<std::string, int, int>> entries;
     collectToc(toc, b->view->getShowCover(), entries);
     int n = (int)std::min(entries.size(), (size_t)capacity);
     for (int i = 0; i < n; i++) {
+        const std::string& name = std::get<0>(entries[(size_t)i]);
         if (titles && title_stride > 0) {
             char* dst = titles + (size_t)i * (size_t)title_stride;
-            size_t len = entries[i].first.size();
+            size_t len = name.size();
             if (len > (size_t)title_stride - 1) {
                 len = (size_t)title_stride - 1;
             }
-            std::memcpy(dst, entries[i].first.c_str(), len);
+            std::memcpy(dst, name.c_str(), len);
             dst[len] = '\0';
         }
         if (start_pages) {
-            start_pages[i] = entries[i].second;
+            start_pages[i] = std::get<1>(entries[(size_t)i]);
+        }
+        if (depths) {
+            int depth = std::get<2>(entries[(size_t)i]);
+            depths[i] = (unsigned char)(depth < 0 ? 0 : (depth > 255 ? 255 : depth));
         }
     }
     return n;

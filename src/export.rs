@@ -156,14 +156,17 @@ mod tests {
             TocChapter {
                 title: "One".into(),
                 start_page: 1,
+                depth: 0,
             },
             TocChapter {
                 title: "Two".into(),
                 start_page: 5,
+                depth: 1,
             },
             TocChapter {
                 title: "Three".into(),
                 start_page: 5,
+                depth: 1,
             },
         ];
         let ch = chapters_from_toc(&toc, 10);
@@ -192,10 +195,12 @@ mod tests {
             TocChapter {
                 title: "Zero".into(),
                 start_page: 0,
+                depth: 0,
             },
             TocChapter {
                 title: "Beyond".into(),
                 start_page: 999,
+                depth: 0,
             },
         ];
         let ch = chapters_from_toc(&toc, 10);

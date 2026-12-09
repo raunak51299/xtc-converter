@@ -52,7 +52,12 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
  * (RN_PAGE_TYPE_COVER) reports one full-page rect. Returns the
  * number of rects written (<= capacity). */
 int      xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity);
-int      xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages, int capacity);
+/* TOC entries in document order (pre-order tree walk). `depths`, when
+ * non-NULL, receives one byte per entry parallel to `start_pages`:
+ * 0 = top level, 1 = child of a top-level entry, etc. NULL is
+ * tolerated (depths are simply not written). */
+int      xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages,
+                      unsigned char* depths, int capacity);
 void     xtc_book_metadata(XtcBook* book, char* title, int title_cap,
                            char* author, int author_cap, char* language, int lang_cap);
 

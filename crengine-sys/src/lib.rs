@@ -71,6 +71,7 @@ extern "C" {
         titles: *mut c_char,
         title_stride: c_int,
         start_pages: *mut c_int,
+        depths: *mut c_uchar,
         capacity: c_int,
     ) -> c_int;
     pub fn xtc_book_metadata(
