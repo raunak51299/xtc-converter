@@ -13,11 +13,17 @@
 //!   pages) untouched, instead of mixing new pagination with old
 //!   pages. The current page is still clamped, never reset to page 1.
 //! - A rerun's pages are staged in `pending_pages` and only replace the
-//!   displayed (complete) page set when the run finishes successfully,
+//!   committed (complete) page set when the run finishes successfully,
 //!   mirroring the worker's exportable snapshot: a cancelled or failed
-//!   rerun keeps the previous complete book on screen and exportable.
-//!   (On the very first open there is no complete set yet, so the
-//!   staged pages are previewed progressively as they stream in.)
+//!   rerun keeps the previous complete book exportable. (On the very
+//!   first open there is no complete set yet, so the staged pages are
+//!   previewed progressively as they stream in.) One display-only
+//!   exception: during a rerun, once the pending copy of the *current*
+//!   page has rendered, the preview shows it immediately (see
+//!   `preview_page_bytes`) so a settings change (e.g. font face) is
+//!   visible promptly instead of only after the whole book re-renders;
+//!   `pages` itself is untouched by this swap, and a discarded rerun
+//!   reverts the preview to the committed page.
 //! - Run supersession (final review I1, part a): every `Open`/`Apply`
 //!   sent from here that carries a run increments `in_flight_runs`;
 //!   every terminal `Done` decrements it (the worker ends even a
@@ -244,6 +250,33 @@ impl App {
         }
     }
 
+    /// Bytes for the preview texture: the pending (new-settings) copy
+    /// of the current page as soon as it has rendered during a rerun,
+    /// else the displayed set's current page. Live-swapping the
+    /// current page is display-only: `pages` (the committed set that
+    /// mirrors the worker's exportable snapshot) is never mutated by
+    /// a rerun in flight, export stays refused while a run is in
+    /// flight, and discarding the rerun in `handle_done` reverts the
+    /// preview to `pages`. Without this, changing only the font on a
+    /// long book left the old-font page on screen for the entire
+    /// re-render (measured ~9.5s for a 1249-page rerun), so the change
+    /// looked like it had no effect.
+    fn preview_page_bytes(&self) -> Option<&[u8]> {
+        if !self.pages.is_empty() && self.pending_page_count > 0 {
+            if let Some(bytes) = self
+                .pending_pages
+                .get(self.current_page)
+                .filter(|b| !b.is_empty())
+            {
+                return Some(bytes.as_slice());
+            }
+        }
+        self.display_pages()
+            .get(self.current_page)
+            .filter(|b| !b.is_empty())
+            .map(|v| v.as_slice())
+    }
+
     /// Keep `current_page` in range (never resets it to 0 unless there
     /// are no pages at all): used on `Opened`/rerun pagination changes.
     fn clamp_current_page(&mut self) {
@@ -458,9 +491,14 @@ impl App {
                         self.pending_pages.resize(index + 1, Vec::new());
                         self.pending_pages[index] = data;
                     }
-                    if self.pages.is_empty() && index == self.current_page {
-                        // First open: the displayed (staged) page just
-                        // arrived; force a texture re-upload.
+                    if index == self.current_page
+                        && (self.pages.is_empty() || self.pending_page_count > 0)
+                    {
+                        // The previewed page just arrived — first open
+                        // (staged set is displayed) or a rerun (the
+                        // current page live-swaps to its pending copy,
+                        // see `preview_page_bytes`): force a texture
+                        // re-upload at the new pages_version.
                         self.pages_version += 1;
                     }
                 }
@@ -517,6 +555,13 @@ impl App {
             // Apply's bare Done, which staged nothing): discard the
             // staged pages and metadata/TOC, keep the previous
             // complete set on screen and exportable.
+            if was_pending {
+                // The preview may have live-swapped to a pending page
+                // (see `preview_page_bytes`); bump the version so the
+                // texture guard re-uploads the reverted committed page
+                // instead of keeping the discarded pending copy.
+                self.pages_version += 1;
+            }
             self.pending_pages.clear();
             self.pending_page_count = 0;
             self.pending_metadata = None;
@@ -654,17 +699,15 @@ impl App {
     /// worker; `load_texture` with `TextureOptions::NEAREST` gives
     /// nearest-neighbour preview scaling.
     fn ensure_preview_texture(&mut self, ctx: &egui::Context) {
-        let Some(bytes) = self.display_pages().get(self.current_page) else {
+        // `preview_page_bytes` already filters empty staged slots (a
+        // first-open page not rendered yet) to `None`; during a rerun
+        // it returns the live-swapped pending current page when that
+        // has arrived, else the committed page.
+        let Some(bytes) = self.preview_page_bytes() else {
             self.preview_texture = None;
             self.texture_page = None;
             return;
         };
-        if bytes.is_empty() {
-            // Staged slot not rendered yet (first open still streaming).
-            self.preview_texture = None;
-            self.texture_page = None;
-            return;
-        }
         if self.preview_texture.is_some()
             && self.texture_page == Some(self.current_page)
             && self.texture_version == self.pages_version
@@ -1288,6 +1331,15 @@ impl App {
             if count > 0 {
                 ui.label(format!("Page {} / {}", self.current_page + 1, count));
             }
+            // A rerun over an already-committed book: the page on
+            // screen may still be the previous rendering (until its
+            // pending copy live-swaps in). Say so in the preview
+            // itself, where the user is looking, instead of leaving
+            // the old rendering to be mistaken for the new settings
+            // (the reported "font didn't change" symptom).
+            if self.converting && !self.pages.is_empty() {
+                ui.label("Rendering with new settings — preview updates as pages arrive…");
+            }
             match &self.preview_texture {
                 Some(texture) => {
                     let avail = ui.available_size();
@@ -1656,6 +1708,178 @@ mod tests {
         assert_eq!(parse_page_jump("abc", 10), None);
         assert_eq!(parse_page_jump("", 10), None);
         assert_eq!(parse_page_jump("3", 0), None);
+    }
+
+    #[test]
+    fn font_only_apply_updates_preview_after_done() {
+        // Motive test for the Martian report ("changing the font
+        // feels like the font remains the same"): a font-only Apply
+        // through the REAL worker must replace the displayed pages
+        // (count and/or bytes) once its run's Done commits, and the
+        // preview texture guard must then re-upload.
+        let mut app = App::new();
+        app.start_open_run(PathBuf::from("tests/fixtures/mini.epub"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "initial open must finish");
+        assert!(!app.pages.is_empty(), "initial open must commit pages");
+        let before_pages = app.pages.clone();
+        let before_count = app.display_page_count();
+        let before_version = app.pages_version;
+        app.current_page = 0;
+
+        // Font-only change, exactly as the combo does it.
+        app.settings.typography.font_face = "Literata".to_string();
+        app.mark_dirty();
+        // Expire the 300ms debounce so maybe_send_apply fires now.
+        app.dirty_since =
+            Some(std::time::Instant::now() - Duration::from_millis(301));
+        app.maybe_send_apply();
+        assert_eq!(app.in_flight_runs, 1, "font Apply must start a run");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "font Apply must finish");
+        assert!(
+            app.pages_version > before_version,
+            "committing the font rerun must bump pages_version"
+        );
+        assert_eq!(
+            app.display_page_count(),
+            app.pages.len(),
+            "display count must follow the committed set"
+        );
+        assert_ne!(
+            app.pages, before_pages,
+            "font-only Apply must replace the displayed page bytes"
+        );
+        // (Count may or may not change on this tiny fixture, so bytes
+        // are the decisive signal; on The Martian the count also
+        // changes — see the env-gated test below.)
+        let _ = before_count;
+    }
+
+    #[test]
+    fn rerun_preview_live_swaps_current_page_and_reverts_on_cancel() {
+        // Regression for "changing the font feels like the font
+        // remains the same": during a rerun the preview must show the
+        // pending current page as soon as it renders (display-only),
+        // fall back to the committed page while it has not, never
+        // mutate the committed set, and revert (with a version bump
+        // so the texture re-uploads) when the rerun is discarded.
+        let mut app = App::new();
+        app.pages = vec![b"old0".to_vec(), b"old1".to_vec()];
+        app.completed_quality = Some(Quality::OneBit);
+        app.current_page = 0;
+        app.pending_page_count = 2;
+        app.pending_pages = vec![Vec::new(), Vec::new()];
+        assert_eq!(
+            app.preview_page_bytes(),
+            Some(b"old0".as_slice()),
+            "empty pending slot must fall back to the committed page"
+        );
+        app.pending_pages[0] = b"new0".to_vec();
+        assert_eq!(
+            app.preview_page_bytes(),
+            Some(b"new0".as_slice()),
+            "rendered pending current page must live-swap into the preview"
+        );
+        assert_eq!(
+            app.pages,
+            vec![b"old0".to_vec(), b"old1".to_vec()],
+            "live swap must not mutate the committed/exportable set"
+        );
+
+        // Discarded rerun (page 1 never rendered): preview reverts.
+        app.note_run_started();
+        let version_before = app.pages_version;
+        app.handle_done();
+        assert!(app.pending_pages.is_empty() && app.pending_page_count == 0);
+        assert_eq!(app.preview_page_bytes(), Some(b"old0".as_slice()));
+        assert_eq!(app.pages, vec![b"old0".to_vec(), b"old1".to_vec()]);
+        assert!(
+            app.pages_version > version_before,
+            "revert must bump pages_version so the texture guard re-uploads"
+        );
+    }
+
+    #[test]
+    fn font_only_apply_on_real_book_updates_preview_after_done() {
+        // Env-gated (XTC_TEST_FONT_EPUB=<path>): the reporter's book
+        // through the REAL App+Worker. Font-only Apply after a
+        // completed open must (a) live-swap the current page to the
+        // new font while the rerun is still in flight and (b) replace
+        // displayed pages/count on Done; timings are printed (the
+        // pre-fix stale-preview window was the whole rerun).
+        let Ok(epub) = std::env::var("XTC_TEST_FONT_EPUB") else {
+            return;
+        };
+        let mut app = App::new();
+        let t0 = std::time::Instant::now();
+        app.start_open_run(PathBuf::from(&epub));
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "Martian open must finish");
+        app.current_page = 2;
+        let before_pages = app.pages.clone();
+        let before_count = app.display_page_count();
+        eprintln!(
+            "APPFONT open secs={:.2} pages={} count={}",
+            t0.elapsed().as_secs_f64(),
+            app.pages.len(),
+            before_count
+        );
+        app.settings.typography.font_face = "Literata".to_string();
+        app.mark_dirty();
+        app.dirty_since = Some(std::time::Instant::now() - Duration::from_millis(301));
+        let t1 = std::time::Instant::now();
+        app.maybe_send_apply();
+        assert_eq!(app.in_flight_runs, 1);
+        let mut saw_done = false;
+        let mut live_swap_secs: Option<f64> = None;
+        while app.in_flight_runs > 0 && t1.elapsed() < Duration::from_secs(300) {
+            app.handle_events();
+            if app.in_flight_runs == 0 {
+                saw_done = true;
+            } else if live_swap_secs.is_none() {
+                // Still rendering: has the current page (index 2)
+                // live-swapped to its new-settings pending copy?
+                if let Some(b) = app.preview_page_bytes() {
+                    if b != before_pages[2].as_slice() {
+                        live_swap_secs = Some(t1.elapsed().as_secs_f64());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "APPFONT apply secs={:.2} done={saw_done} live_swap_secs={live_swap_secs:?} pages={} count={} bytes_changed={}",
+            t1.elapsed().as_secs_f64(),
+            app.pages.len(),
+            app.display_page_count(),
+            app.pages != before_pages
+        );
+        assert_eq!(app.in_flight_runs, 0, "font Apply must finish");
+        assert!(
+            live_swap_secs.is_some(),
+            "current page must live-swap to the new font BEFORE the rerun's Done \
+             (pre-fix it showed the old-font page for the whole ~9.5s rerun)"
+        );
+        assert_ne!(app.pages, before_pages, "displayed bytes must change");
+        assert_ne!(
+            app.display_page_count(),
+            before_count,
+            "displayed page count must change on the real book"
+        );
     }
 
     #[test]

@@ -617,6 +617,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn font_face_sequence_on_real_book_changes_pages_and_p3() {
+        // Env-gated decisive test for "changing the font feels like
+        // the font remains the same" on the reporter's book (no
+        // embedded fonts / no font-family CSS, so Default is
+        // crengine's built-in face). XTC_TEST_FONT_EPUB=<path>.
+        // Mirrors the app's exact same-Engine sequence in the
+        // worker (set_typography + 1-bit set_rendering + paginate,
+        // pages rendered sequentially as the worker does) with the
+        // reporter's saved settings (size25/margin20/align3/hyph off).
+        let Ok(epub) = std::env::var("XTC_TEST_FONT_EPUB") else {
+            return;
+        };
+        fn diff_pct(a: &[u8], b: &[u8]) -> f64 {
+            let n = a.len().max(b.len());
+            if n == 0 {
+                return 0.0;
+            }
+            let diff = a
+                .iter()
+                .zip(b.iter())
+                .filter(|(x, y)| x != y)
+                .count()
+                + a.len().abs_diff(b.len());
+            diff as f64 * 100.0 / n as f64
+        }
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new(&epub), &assets).unwrap();
+        e.set_device(Device::X4);
+        let mut typo = Typography {
+            font_size: 25,
+            margin: 20,
+            alignment: 3,
+            hyph_mode: HyphMode::Off,
+            font_weight: 400,
+            word_spacing_pct: 100,
+            ignore_doc_margins: true,
+            ..Typography::default()
+        };
+        // One face step: set_typography (worker order), 1-bit
+        // rendering, paginate, then render through 0..=2 keeping p3
+        // (index 2) — sequential render is what the worker does and
+        // avoids crengine's cold-page first-draw variance.
+        let step = |e: &mut Engine, typo: &Typography| -> (usize, Vec<u8>) {
+            e.set_typography(typo);
+            e.set_rendering(FONT_AA_NONE, FONT_HINTING_BYTECODE);
+            let pages = e.paginate().unwrap();
+            let mut buf = Vec::new();
+            for i in 0..=2 {
+                buf = e.render_page(i).unwrap().unwrap().to_vec();
+            }
+            (pages, buf)
+        };
+        typo.font_face = String::new();
+        let (default_pages, default_p3) = step(&mut e, &typo);
+        typo.font_face = "Literata".to_string();
+        let (literata_pages, literata_p3) = step(&mut e, &typo);
+        typo.font_face = String::new();
+        let (back_pages, back_p3) = step(&mut e, &typo);
+        typo.font_face = "Crimson Pro".to_string();
+        let (crimson_pages, crimson_p3) = step(&mut e, &typo);
+        eprintln!("FONTSEQ face=\"\"        pages={default_pages} p3_diff_vs_default=0.0000%");
+        eprintln!(
+            "FONTSEQ face=\"Literata\"  pages={literata_pages} p3_diff_vs_default={:.4}%",
+            diff_pct(&literata_p3, &default_p3)
+        );
+        eprintln!(
+            "FONTSEQ face=\"\" (back)  pages={back_pages} p3_diff_vs_default={:.4}% p3_eq_default={}",
+            diff_pct(&back_p3, &default_p3),
+            back_p3 == default_p3
+        );
+        eprintln!(
+            "FONTSEQ face=\"Crimson Pro\" pages={crimson_pages} p3_diff_vs_default={:.4}%",
+            diff_pct(&crimson_p3, &default_p3)
+        );
+        eprintln!(
+            "FONTSEQ p3_diff_crimson_vs_literata={:.4}% back_vs_crimson={:.4}%",
+            diff_pct(&crimson_p3, &literata_p3),
+            diff_pct(&crimson_p3, &back_p3)
+        );
+        assert_ne!(
+            literata_pages, default_pages,
+            "Literata must repaginate vs Default on the same engine"
+        );
+        assert_ne!(
+            crimson_pages, default_pages,
+            "Crimson Pro must repaginate vs Default on the same engine"
+        );
+        assert_ne!(
+            literata_p3, default_p3,
+            "Literata p3 must differ from Default on the same engine"
+        );
+        assert_eq!(
+            back_pages, default_pages,
+            "returning to Default must restore the page count"
+        );
+        assert_eq!(
+            back_p3, default_p3,
+            "returning to Default must reproduce the initial Default p3 exactly"
+        );
+        assert_ne!(
+            crimson_p3, back_p3,
+            "Crimson Pro p3 must differ from Default-after-Literata"
+        );
+    }
+
     /// Render page 0 with `t` (after paginate) on `e`, copying bytes.
     fn render_with(e: &mut Engine, t: &Typography) -> Vec<u8> {
         e.set_typography(t);
