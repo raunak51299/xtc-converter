@@ -581,6 +581,24 @@ impl App {
         self.clamp_current_page();
     }
 
+    /// Drag-and-drop: open the first dropped `.epub` through the same
+    /// flow as the Open button (`start_open_run`), respecting the
+    /// same in-flight gating (`can_open`). Non-EPUB drops are ignored.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(path) = epub_from_drop(&paths) {
+            if self.can_open() {
+                self.start_open_run(path);
+            }
+        }
+    }
+
     fn open_book_dialog(&mut self) {
         if !self.can_open() {
             return;
@@ -1405,6 +1423,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_dropped_files(ctx);
         self.handle_events();
         self.handle_keyboard(ctx);
 
@@ -1487,6 +1506,18 @@ fn parse_page_jump(text: &str, page_count: usize) -> Option<usize> {
 /// nested-TOC rendering.
 fn toc_indent(depth: u8) -> f32 {
     12.0 + f32::from(depth) * 15.0
+}
+
+/// First `.epub` path (case-insensitive extension) in a drag-drop
+/// set, if any. Non-EPUB drops are ignored.
+fn epub_from_drop(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    paths
+        .iter()
+        .find(|p| {
+            p.extension()
+                .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("epub"))
+        })
+        .cloned()
 }
 
 /// Empty/whitespace-only text becomes `None` (fall back to book data).
@@ -1713,6 +1744,24 @@ mod tests {
         }
         // Returning to Default after the tour reproduces it exactly.
         assert_eq!(render(&mut e, ""), default);
+    }
+
+    #[test]
+    fn epub_from_drop_picks_first_epub() {
+        let p = |s: &str| PathBuf::from(s);
+        // First .epub wins, whenever it appears in the drop set.
+        assert_eq!(
+            epub_from_drop(&[p("a.txt"), p("b.epub"), p("c.epub")]),
+            Some(p("b.epub"))
+        );
+        assert_eq!(epub_from_drop(&[p("only.epub")]), Some(p("only.epub")));
+        // Extension matching is case-insensitive.
+        assert_eq!(epub_from_drop(&[p("BOOK.EPUB")]), Some(p("BOOK.EPUB")));
+        assert_eq!(epub_from_drop(&[p("Book.Epub")]), Some(p("Book.Epub")));
+        // Non-EPUB drops and empty sets open nothing.
+        assert_eq!(epub_from_drop(&[p("a.txt"), p("b.pdf")]), None);
+        assert_eq!(epub_from_drop(&[]), None);
+        assert_eq!(epub_from_drop(&[p("noext"), p("x.epub.bak")]), None);
     }
 
     #[test]
