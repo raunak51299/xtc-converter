@@ -2,6 +2,8 @@
 
 Local desktop converter: **EPUB → XTC / XTCH / XTCZ** for Xteink e-readers (X4, X3), with a preview that shows the exact exported pages. Native Rust + egui, no browser involved.
 
+<img src="docs/screenshot.png" alt="xtc-converter UI showing a book cover preview" width="960">
+
 ## Run
 
 - Ready-to-run portable build: `dist\xtc-converter-win64\xtc-converter.exe` (DLLs bundled alongside — just double-click).
