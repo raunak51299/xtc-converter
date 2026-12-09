@@ -4,3 +4,4 @@
 *.xtch
 *.xtcz
 /dist/
+.superpowers/
