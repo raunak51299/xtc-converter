@@ -2,7 +2,8 @@
 //! zero-page rejection, and TOC-to-container chapter conversion.
 
 use crate::worker::{Quality, TocChapter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Replace `<>:"/\|?*` and control chars with `_`, trim trailing
 /// dots/spaces, and fall back to `"book"` when nothing remains.
@@ -39,6 +40,60 @@ pub fn export_path_for(title: &str, quality: Quality, compressed: bool) -> PathB
         }
     };
     PathBuf::from(format!("{}.{}", sanitize_filename(title), ext))
+}
+
+/// Single-page export extension for a completed snapshot's quality:
+/// `xtg` (1-bit) or `xth` (2-bit) — the encoded page formats
+/// themselves, unlike the whole-book `xtc`/`xtch` containers.
+pub fn page_export_extension(quality: Quality) -> &'static str {
+    match quality {
+        Quality::OneBit => "xtg",
+        Quality::TwoBit => "xth",
+    }
+}
+
+/// Default single-page export filename: `page_<n>.<ext>` with `n`
+/// 1-based (the preview's "Page N"), extension from `quality`.
+pub fn page_export_filename(page_index: usize, quality: Quality) -> String {
+    format!(
+        "page_{}.{}",
+        page_index + 1,
+        page_export_extension(quality)
+    )
+}
+
+static PAGE_TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Write one encoded page's bytes to `dest` via a unique temporary
+/// sibling + rename (the same discipline as whole-book export), so
+/// readers never observe a partial file. Bytes pass through
+/// unchanged: what is written is exactly the displayed page's
+/// XTG/XTH encoding, header included.
+pub fn write_page_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir: &Path = dir.unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page".to_string());
+    let unique = PAGE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    match std::fs::rename(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // Some platforms refuse to rename over an existing file;
+            // remove the destination and retry once.
+            let _ = std::fs::remove_file(dest);
+            match std::fs::rename(&tmp, dest) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!("writing {}: {first}", dest.display()))
+                }
+            }
+        }
+    }
 }
 
 /// Reject exporting a book with no pages.
@@ -187,6 +242,34 @@ mod tests {
             }
         );
         assert_eq!(ch.len(), 2, "duplicate start pages merge, first title wins");
+    }
+
+    #[test]
+    fn page_filename_and_extension_follow_quality() {
+        assert_eq!(page_export_extension(Quality::OneBit), "xtg");
+        assert_eq!(page_export_extension(Quality::TwoBit), "xth");
+        // 1-based numbering (matches the preview's "Page N").
+        assert_eq!(page_export_filename(0, Quality::OneBit), "page_1.xtg");
+        assert_eq!(page_export_filename(4, Quality::TwoBit), "page_5.xth");
+        assert_eq!(page_export_filename(41, Quality::OneBit), "page_42.xtg");
+    }
+
+    #[test]
+    fn page_file_bytes_pass_through_unchanged() {
+        // The written bytes must be exactly the displayed page's
+        // encoded bytes (XTG/XTH incl. header): temp+rename must not
+        // transform anything, and no temp sibling may be left behind.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("page_1.xtg");
+        let bytes: Vec<u8> = b"XTG\0fake-page-bytes".to_vec();
+        write_page_file(&dest, &bytes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["page_1.xtg".to_string()]);
     }
 
     #[test]

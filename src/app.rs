@@ -330,6 +330,18 @@ impl App {
             && self.in_flight_runs == 0
     }
 
+    /// Whether the currently displayed page may be exported on its
+    /// own: the same gating as whole-book `Export` (completed
+    /// snapshot, no run/export in flight) plus a committed,
+    /// non-empty page on screen to save.
+    fn can_export_page(&self) -> bool {
+        self.can_export()
+            && self
+                .pages
+                .get(self.current_page)
+                .is_some_and(|p| !p.is_empty())
+    }
+
     fn mark_dirty(&mut self) {
         let now = Instant::now();
         self.dirty_since = Some(now);
@@ -689,6 +701,41 @@ impl App {
         });
     }
 
+    /// "Export Page": save the currently displayed page's exact
+    /// encoded bytes (XTG/XTH incl. header, already in memory) to a
+    /// user-chosen path. Synchronous (one page), so no worker
+    /// round-trip; gated exactly like `Export` (`can_export_page`),
+    /// and the extension comes from the completed snapshot's
+    /// quality, never the panel's current selection.
+    fn export_page_dialog(&mut self) {
+        if !self.can_export_page() {
+            return;
+        }
+        let Some(quality) = self.completed_quality else {
+            return;
+        };
+        let default_name = crate::export::page_export_filename(self.current_page, quality);
+        let picked = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Xteink page", &[crate::export::page_export_extension(quality)])
+            .save_file();
+        let Some(path) = picked else { return };
+        let bytes = self.pages[self.current_page].clone();
+        match crate::export::write_page_file(&path, &bytes) {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(format!(
+                    "Saved page {} to {}",
+                    self.current_page + 1,
+                    path.display()
+                ));
+            }
+            Err(message) => {
+                self.error = Some(message);
+            }
+        }
+    }
+
     /// Send the debounced `Apply` once settings have been stable for
     /// [`DEBOUNCE`]. With no book open the worker only stores the
     /// settings (no events), which is exactly what we want: a later
@@ -868,6 +915,12 @@ impl App {
                     .clicked()
                 {
                     self.export_dialog();
+                }
+                if ui
+                    .add_enabled(self.can_export_page(), egui::Button::new("Export Page"))
+                    .clicked()
+                {
+                    self.export_page_dialog();
                 }
                 if self.exporting {
                     ui.label("Exporting…");
@@ -1621,6 +1674,22 @@ mod tests {
         );
         assert_eq!(quality_of_first_page(b""), None);
         assert_eq!(quality_of_first_page(b"????"), None);
+    }
+
+    #[test]
+    fn export_page_gating_matches_export() {
+        let mut app = App::new();
+        assert!(!app.can_export_page(), "no pages -> no page export");
+        app.pages = vec![b"XTG\0p1".to_vec(), b"XTG\0p2".to_vec()];
+        app.completed_quality = Some(Quality::OneBit);
+        app.current_page = 1;
+        assert!(app.can_export_page());
+        app.note_run_started();
+        assert!(!app.can_export_page(), "refused while a run is in flight");
+        app.note_run_done();
+        assert!(app.can_export_page());
+        app.pages[1].clear();
+        assert!(!app.can_export_page(), "empty current page -> refused");
     }
 
     #[test]
