@@ -27,12 +27,20 @@ Noto Sans, Source Serif 4, Lora, Open Sans, Merriweather.
 
 ## Hyphenation patterns (`hyph/`)
 
-CoolReader hyphenation dictionaries copied from `../xtc-converter.web.app/hyph/`
-(all 26 files present there: `ar bg bn cs da de el en en-gb es fa fi fr gu hu
-it mr nl pa pl pt ru ta te uk zh-latn-pinyin`). Each file's XML header names its
-upstream source in the `hyph-utf8` package (TeX hyphenation patterns,
-originally from http://www.hyphenation.org/tex); see the header of each
-`.pattern` file for its title, copyright and notice.
+CoolReader hyphenation dictionaries (54 files). The original 26 came from
+`../xtc-converter.web.app/hyph/` (`ar bg bn cs da de el en en-gb es fa fi fr gu
+hu it mr nl pa pl pt ru ta te uk zh-latn-pinyin`) and are kept unchanged. The
+28 added for full coverage — `ca cy eo et eu fur ga gl hr hy is ka la lt lv mk
+no oc pms pt-br rm ro sk sl sr sv tr zu` — were copied from
+`../x4converter.rho.sh/patterns/` (crengine/TeX patterns, renamed from e.g.
+`Swedish.pattern` to the language code `<code>.pattern` the rho.sh dropdown
+uses) and given the `title`/`lang`/`lefthyphenmin`/`righthyphenmin`
+attributes crengine's `HyphDictionaryList::open` requires on
+`<HyphenationDescription>` (the rho.sh copies ship without them and would
+otherwise never register). Each file's XML header names its upstream source
+in the `hyph-utf8` package (TeX hyphenation patterns, originally from
+http://www.hyphenation.org/tex); see the header of each `.pattern` file for
+its title, copyright and notice.
 
 Examples: `en.pattern` — American English; Copyright (C) 1990, 2004, 2005
 Gerard D.C. Kuiken. `de.pattern` — German, reformed orthography (2006);

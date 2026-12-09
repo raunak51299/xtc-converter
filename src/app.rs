@@ -1078,7 +1078,14 @@ impl App {
                         self.settings.typography.hyph_mode == HyphMode::Dictionary;
                     let before_lang = self.settings.typography.hyph_language_override.clone();
                     let shown_lang = before_lang
-                        .clone()
+                        .as_deref()
+                        .and_then(|code| {
+                            crate::assets::HYPH_LANGUAGES
+                                .iter()
+                                .find(|(c, _)| *c == code)
+                                .map(|(_, d)| d.to_string())
+                        })
+                        .or_else(|| before_lang.clone())
                         .unwrap_or_else(|| "Auto (from EPUB)".to_string());
                     ui.add_enabled_ui(dict_active, |ui| {
                         egui::ComboBox::from_label("Language")
@@ -1089,11 +1096,11 @@ impl App {
                                     None,
                                     "Auto (from EPUB)",
                                 );
-                                for code in crate::assets::HYPH_LANGUAGES {
+                                for (code, display) in crate::assets::HYPH_LANGUAGES {
                                     ui.selectable_value(
                                         &mut self.settings.typography.hyph_language_override,
                                         Some(code.to_string()),
-                                        *code,
+                                        *display,
                                     );
                                 }
                             });

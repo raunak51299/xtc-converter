@@ -91,44 +91,135 @@ const FONT_FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// Hyphenation pattern language codes bundled in [`HYPH_FILES`]
-/// (file name minus `.pattern`), sorted. Used by the settings UI
-/// language combo and by the worker's Auto-language resolution.
-pub const HYPH_LANGUAGES: &[&str] = &[
-    "ar", "bg", "bn", "cs", "da", "de", "el", "en", "en-gb", "es", "fa", "fi", "fr", "gu",
-    "hu", "it", "mr", "nl", "pa", "pl", "pt", "ru", "ta", "te", "uk", "zh-latn-pinyin",
+/// Hyphenation pattern languages bundled in [`HYPH_FILES`]:
+/// `(code, display name)` pairs sorted by code, where `code` is the
+/// pattern file name minus `.pattern`. Codes are the dictionary ids
+/// the C++ wrapper activates (`<code>.pattern`): full tags like
+/// `en-gb`/`pt-br` must match their file names exactly. Used by the
+/// settings UI language combo and by the worker's Auto-language
+/// resolution. Display names follow the rho.sh converter's labels
+/// where it has an entry (`../x4converter.rho.sh/index.html`).
+pub const HYPH_LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("bg", "Bulgarian"),
+    ("bn", "Bengali"),
+    ("ca", "Catalan"),
+    ("cs", "Czech"),
+    ("cy", "Welsh"),
+    ("da", "Danish"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "English"),
+    ("en-gb", "English (UK)"),
+    ("eo", "Esperanto"),
+    ("es", "Spanish"),
+    ("et", "Estonian"),
+    ("eu", "Basque"),
+    ("fa", "Persian"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("fur", "Friulian"),
+    ("ga", "Irish"),
+    ("gl", "Galician"),
+    ("gu", "Gujarati"),
+    ("hr", "Croatian"),
+    ("hu", "Hungarian"),
+    ("hy", "Armenian"),
+    ("is", "Icelandic"),
+    ("it", "Italian"),
+    ("ka", "Georgian"),
+    ("la", "Latin"),
+    ("lt", "Lithuanian"),
+    ("lv", "Latvian"),
+    ("mk", "Macedonian"),
+    ("mr", "Marathi"),
+    ("nl", "Dutch"),
+    ("no", "Norwegian"),
+    ("oc", "Occitan"),
+    ("pa", "Panjabi"),
+    ("pl", "Polish"),
+    ("pms", "Piedmontese"),
+    ("pt", "Portuguese"),
+    ("pt-br", "Portuguese (Brazil)"),
+    ("rm", "Romansh"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("sr", "Serbian"),
+    ("sv", "Swedish"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("zh-latn-pinyin", "Chinese (Pinyin)"),
+    ("zu", "Zulu"),
 ];
+
+/// Whether `code` names a bundled hyphenation pattern (exact,
+/// case-sensitive match against [`HYPH_LANGUAGES`] codes).
+pub fn has_hyph_language(code: &str) -> bool {
+    HYPH_LANGUAGES.iter().any(|(c, _)| *c == code)
+}
 
 const HYPH_FILES: &[(&str, &[u8])] = &[
     ("ar.pattern", include_bytes!("../assets/hyph/ar.pattern")),
     ("bg.pattern", include_bytes!("../assets/hyph/bg.pattern")),
     ("bn.pattern", include_bytes!("../assets/hyph/bn.pattern")),
+    ("ca.pattern", include_bytes!("../assets/hyph/ca.pattern")),
     ("cs.pattern", include_bytes!("../assets/hyph/cs.pattern")),
+    ("cy.pattern", include_bytes!("../assets/hyph/cy.pattern")),
     ("da.pattern", include_bytes!("../assets/hyph/da.pattern")),
     ("de.pattern", include_bytes!("../assets/hyph/de.pattern")),
     ("el.pattern", include_bytes!("../assets/hyph/el.pattern")),
     ("en.pattern", include_bytes!("../assets/hyph/en.pattern")),
     ("en-gb.pattern", include_bytes!("../assets/hyph/en-gb.pattern")),
+    ("eo.pattern", include_bytes!("../assets/hyph/eo.pattern")),
     ("es.pattern", include_bytes!("../assets/hyph/es.pattern")),
+    ("et.pattern", include_bytes!("../assets/hyph/et.pattern")),
+    ("eu.pattern", include_bytes!("../assets/hyph/eu.pattern")),
     ("fa.pattern", include_bytes!("../assets/hyph/fa.pattern")),
     ("fi.pattern", include_bytes!("../assets/hyph/fi.pattern")),
     ("fr.pattern", include_bytes!("../assets/hyph/fr.pattern")),
+    ("fur.pattern", include_bytes!("../assets/hyph/fur.pattern")),
+    ("ga.pattern", include_bytes!("../assets/hyph/ga.pattern")),
+    ("gl.pattern", include_bytes!("../assets/hyph/gl.pattern")),
     ("gu.pattern", include_bytes!("../assets/hyph/gu.pattern")),
+    ("hr.pattern", include_bytes!("../assets/hyph/hr.pattern")),
     ("hu.pattern", include_bytes!("../assets/hyph/hu.pattern")),
+    ("hy.pattern", include_bytes!("../assets/hyph/hy.pattern")),
+    ("is.pattern", include_bytes!("../assets/hyph/is.pattern")),
     ("it.pattern", include_bytes!("../assets/hyph/it.pattern")),
+    ("ka.pattern", include_bytes!("../assets/hyph/ka.pattern")),
+    ("la.pattern", include_bytes!("../assets/hyph/la.pattern")),
+    ("lt.pattern", include_bytes!("../assets/hyph/lt.pattern")),
+    ("lv.pattern", include_bytes!("../assets/hyph/lv.pattern")),
+    ("mk.pattern", include_bytes!("../assets/hyph/mk.pattern")),
     ("mr.pattern", include_bytes!("../assets/hyph/mr.pattern")),
     ("nl.pattern", include_bytes!("../assets/hyph/nl.pattern")),
+    ("no.pattern", include_bytes!("../assets/hyph/no.pattern")),
+    ("oc.pattern", include_bytes!("../assets/hyph/oc.pattern")),
     ("pa.pattern", include_bytes!("../assets/hyph/pa.pattern")),
     ("pl.pattern", include_bytes!("../assets/hyph/pl.pattern")),
+    ("pms.pattern", include_bytes!("../assets/hyph/pms.pattern")),
     ("pt.pattern", include_bytes!("../assets/hyph/pt.pattern")),
+    ("pt-br.pattern", include_bytes!("../assets/hyph/pt-br.pattern")),
+    ("rm.pattern", include_bytes!("../assets/hyph/rm.pattern")),
+    ("ro.pattern", include_bytes!("../assets/hyph/ro.pattern")),
     ("ru.pattern", include_bytes!("../assets/hyph/ru.pattern")),
+    ("sk.pattern", include_bytes!("../assets/hyph/sk.pattern")),
+    ("sl.pattern", include_bytes!("../assets/hyph/sl.pattern")),
+    ("sr.pattern", include_bytes!("../assets/hyph/sr.pattern")),
+    ("sv.pattern", include_bytes!("../assets/hyph/sv.pattern")),
     ("ta.pattern", include_bytes!("../assets/hyph/ta.pattern")),
     ("te.pattern", include_bytes!("../assets/hyph/te.pattern")),
+    ("tr.pattern", include_bytes!("../assets/hyph/tr.pattern")),
     ("uk.pattern", include_bytes!("../assets/hyph/uk.pattern")),
     (
         "zh-latn-pinyin.pattern",
         include_bytes!("../assets/hyph/zh-latn-pinyin.pattern"),
     ),
+    ("zu.pattern", include_bytes!("../assets/hyph/zu.pattern")),
 ];
 
 static TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -259,7 +350,7 @@ mod tests {
 
         let expected_patterns: Vec<String> = HYPH_LANGUAGES
             .iter()
-            .map(|c| format!("{c}.pattern"))
+            .map(|(c, _)| format!("{c}.pattern"))
             .collect();
         assert_eq!(expected_patterns.len(), HYPH_FILES.len());
         for name in expected_patterns {
@@ -274,6 +365,73 @@ mod tests {
                 "{} is empty",
                 path.display()
             );
+        }
+    }
+
+    #[test]
+    fn hyph_files_on_disk_are_registered() {
+        // Every assets/hyph/*.pattern file on disk must be registered
+        // in HYPH_LANGUAGES (and vice versa): a copied-but-unregistered
+        // pattern would silently never reach the UI/worker.
+        let mut disk: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir("assets/hyph").unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".pattern") {
+                disk.push(stem.to_string());
+            }
+        }
+        disk.sort();
+        let mut registered: Vec<String> = HYPH_LANGUAGES
+            .iter()
+            .map(|(c, _)| c.to_string())
+            .collect();
+        registered.sort();
+        assert_eq!(disk, registered);
+    }
+
+    #[test]
+    fn hyph_languages_match_embedded_files() {
+        // Every HYPH_LANGUAGES code has exactly one embedded entry
+        // and vice versa (no duplicates, no orphans either way).
+        let mut codes: Vec<&str> = HYPH_LANGUAGES.iter().map(|(c, _)| *c).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), HYPH_LANGUAGES.len(), "duplicate codes");
+        let mut embedded: Vec<String> = HYPH_FILES
+            .iter()
+            .map(|(name, _)| {
+                name.strip_suffix(".pattern")
+                    .expect("embedded hyph file must end in .pattern")
+                    .to_string()
+            })
+            .collect();
+        embedded.sort();
+        let code_strings: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
+        assert_eq!(code_strings, embedded);
+        // Every embedded pattern is non-empty (a zero-byte include
+        // would compile but never activate in crengine).
+        for (name, bytes) in HYPH_FILES {
+            assert!(!bytes.is_empty(), "{name} is empty");
+        }
+    }
+
+    #[test]
+    fn hyph_patterns_carry_crengine_headers() {
+        // crengine's HyphDictionaryList::open only registers a
+        // `.pattern` file whose <HyphenationDescription> carries
+        // title/lang/lefthyphenmin/righthyphenmin attributes
+        // (crhyphman.cpp HyphPatternReader::isValid); a headerless
+        // file compiles and extracts fine but silently never
+        // activates (the rho.sh copies needed headers injected).
+        for (name, bytes) in HYPH_FILES {
+            let text = String::from_utf8_lossy(bytes);
+            for attr in ["title=\"", "lang=\"", "lefthyphenmin=\"", "righthyphenmin=\""] {
+                assert!(
+                    text.contains(attr),
+                    "{name} is missing HyphenationDescription {attr} attribute"
+                );
+            }
         }
     }
 }

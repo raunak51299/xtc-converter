@@ -152,11 +152,11 @@ pub fn auto_hyph_language(book_language: &str) -> Option<String> {
     if tag.is_empty() {
         return None;
     }
-    if crate::assets::HYPH_LANGUAGES.contains(&tag.as_str()) {
+    if crate::assets::has_hyph_language(&tag) {
         return Some(tag);
     }
     let primary = tag.split('-').next().unwrap_or("").to_string();
-    if crate::assets::HYPH_LANGUAGES.contains(&primary.as_str()) {
+    if crate::assets::has_hyph_language(&primary) {
         Some(primary)
     } else {
         None
@@ -177,7 +177,7 @@ fn resolve_hyph_language(typo: &mut Typography, book_language: &str) {
         .hyph_language_override
         .as_ref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| crate::assets::HYPH_LANGUAGES.contains(&s.as_str()));
+        .filter(|s| crate::assets::has_hyph_language(s));
     let effective = explicit.or_else(|| auto_hyph_language(book_language));
     match typo.hyph_mode {
         HyphMode::Dictionary => match effective {
@@ -1465,6 +1465,11 @@ mod tests {
         assert_eq!(auto_hyph_language("en-GB"), Some("en-gb".into()));
         assert_eq!(auto_hyph_language("en-US"), Some("en".into()));
         assert_eq!(auto_hyph_language("de_DE"), Some("de".into()));
+        // Newly bundled codes (rho.sh pattern set) resolve too,
+        // including full hyphenated tags matched exactly.
+        assert_eq!(auto_hyph_language("sv-SE"), Some("sv".into()));
+        assert_eq!(auto_hyph_language("pt-BR"), Some("pt-br".into()));
+        assert_eq!(auto_hyph_language("tr"), Some("tr".into()));
         assert_eq!(auto_hyph_language("ja"), None);
         assert_eq!(auto_hyph_language(""), None);
 

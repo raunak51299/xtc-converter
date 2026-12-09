@@ -851,6 +851,39 @@ mod tests {
     }
 
     #[test]
+    fn newly_added_hyph_language_activates() {
+        // Codes added with the full rho.sh coverage must activate
+        // through the wrapper's "<code>.pattern" dictionary id.
+        // eo/ca (Esperanto/Catalan, added in that change) hyphenate
+        // the (English) fixture differently from Off on a narrow
+        // column; an unregistered, headerless, or missing file
+        // would silently fall back to no hyphenation and render
+        // exactly like Off. Returning to Off must reset exactly.
+        let (mut e, _a) = open_engine(200);
+        let mut t = Typography {
+            font_size: 20,
+            ..Typography::default()
+        };
+        t.hyph_mode = HyphMode::Off;
+        let off = render_with(&mut e, &t);
+        t.hyph_mode = HyphMode::Dictionary;
+        for code in ["eo", "ca"] {
+            t.hyph_language_override = Some(code.to_string());
+            let rendered = render_with(&mut e, &t);
+            assert_ne!(
+                rendered, off,
+                "Dictionary({code}) must differ from Off ({code}.pattern must be active)"
+            );
+        }
+        t.hyph_mode = HyphMode::Off;
+        assert_eq!(
+            render_with(&mut e, &t),
+            off,
+            "Off after Dictionary(new code) must reset exactly"
+        );
+    }
+
+    #[test]
     fn custom_font_copied_after_open_becomes_usable() {
         // Live registration: a font file copied into the font dir
         // AFTER the engine opened must become selectable via the
