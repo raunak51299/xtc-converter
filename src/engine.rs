@@ -97,7 +97,9 @@ impl Default for Typography {
         // font_size/margin tuned toward rho.sh's effective WASM scale
         // (nominal 22 renders larger there; see parity tune report).
         Typography {
-            font_face: "Literata".to_string(),
+            // "" = "Default (EPUB)": don't force a face; the book's own
+            // fonts/defaults govern. (User-requested default.)
+            font_face: String::new(),
             font_size: 25,
             line_spacing_pct: 120,
             margin: 20,
