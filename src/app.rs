@@ -1067,17 +1067,32 @@ impl App {
                     // Image dithering. Image rects are real now
                     // (wrapper reports <img>/<image> rects and a
                     // full-page rect for the generated cover), and
-                    // the worker dithers ONLY those areas at full
-                    // strength with unclamped error diffusion — text
-                    // is plain-quantized, so no text combing. (The
-                    // persisted dither_strength field is kept for
-                    // settings-file compatibility; image areas always
-                    // use strength 1.0 because partial diffusion
-                    // systematically loses mid-gray image tones.)
+                    // the worker dithers ONLY those areas with
+                    // unclamped error diffusion at the strength below
+                    // — text is plain-quantized at every strength, so
+                    // no text combing. Honest trade-off: strengths
+                    // below 100% diffuse only part of the quantization
+                    // error and lose some mid-gray image tone; the
+                    // slider is the user's choice (default 70%,
+                    // matching rho.sh / the web app).
                     if ui
                         .checkbox(&mut self.settings.dither, "Dither images")
                         .changed()
                     {
+                        self.mark_dirty();
+                    }
+                    let mut strength_pct = self.settings.dither_strength * 100.0;
+                    if ui
+                        .add_enabled(
+                            self.settings.dither,
+                            egui::Slider::new(&mut strength_pct, 0.0..=100.0)
+                                .text("Dither strength")
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.settings.dither_strength =
+                            (strength_pct / 100.0).clamp(0.0, 1.0);
                         self.mark_dirty();
                     }
 

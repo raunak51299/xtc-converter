@@ -29,6 +29,15 @@ void     xtc_book_set_typography(XtcBook* book, const char* font_face, int font_
                                  const char* hyph_language, int hyph_mode,
                                  int font_weight, int word_spacing_pct,
                                  int ignore_doc_margins);
+/* Font rasterization mode (crengine font_antialiasing_t /
+ * hinting_mode_t values from lvfont.h: AA none=0, big=1, all=2,
+ * gray=3, ...; hinting disabled=0, bytecode=1, autohint=2).
+ * -1 = leave unchanged. Values persist on the book: every later
+ * xtc_book_set_typography re-sends them, so a typography apply can
+ * never silently revert the mode. The worker derives them from the
+ * output quality (1-bit: AA none + bytecode hinting; 2-bit: AA all +
+ * bytecode hinting) — rho.sh's fast-mode settings. */
+void     xtc_book_set_rendering(XtcBook* book, int font_antialiasing, int font_hinting);
 int      xtc_book_paginate(XtcBook* book);      /* 0 = ok */
 int      xtc_book_page_count(XtcBook* book);
 /* Renders page_index to an 8-bit grayscale buffer (0=black, 255=white),

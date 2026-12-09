@@ -15,8 +15,8 @@ use crate::assets::Assets;
 use anyhow::{Context, Result};
 use crengine_sys::{
     xtc_book_close, xtc_book_image_rects, xtc_book_metadata, xtc_book_open, xtc_book_page_count,
-    xtc_book_paginate, xtc_book_render_page, xtc_book_set_screen, xtc_book_set_typography,
-    xtc_book_toc, XtcBook, XtcRect,
+    xtc_book_paginate, xtc_book_render_page, xtc_book_set_rendering, xtc_book_set_screen,
+    xtc_book_set_typography, xtc_book_toc, XtcBook, XtcRect,
 };
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -45,6 +45,23 @@ impl Device {
         dpi: 212,
     };
 }
+
+/// crengine `font_antialiasing_t` values (lvfont.h, installed
+/// headers): 0=none, 1=big, 2=all, 3=gray, 4..=LCD. The worker picks
+/// per output quality (rho.sh fast mode): 1-bit -> NONE so glyphs
+/// rasterize as solid black/white (grayscale AA edges would be
+/// clipped by the 1-bit threshold into thin spindly strokes);
+/// 2-bit -> ALL (grayscale has somewhere to go).
+pub const FONT_AA_NONE: i32 = 0;
+pub const FONT_AA_ALL: i32 = 2;
+
+/// crengine `hinting_mode_t` values (lvfont.h): 0=disabled,
+/// 1=bytecode interpreter (native TrueType hinting), 2=autohint.
+/// rho.sh: 1-bit/fast uses bytecode (1, "native hinting for crisp
+/// edges"); 2-bit/HQ uses autohint (2) — also the engine default, so
+/// 2-bit output is unchanged from before this setting existed.
+pub const FONT_HINTING_BYTECODE: i32 = 1;
+pub const FONT_HINTING_AUTOHINT: i32 = 2;
 
 /// Hyphenation mode (rho.sh parity). `Off` must really disable
 /// hyphenation even on an engine where a mode was previously on.
@@ -103,13 +120,18 @@ impl Default for Typography {
             font_size: 25,
             line_spacing_pct: 120,
             margin: 20,
-            alignment: 3,
+            // -1 = Default (book's own alignment), NOT forced justify:
+            // forced justification makes wide word-gap rivers at this
+            // page width. rho.sh defaults to Align=Default too.
+            alignment: -1,
             font_weight: 400,
             word_spacing_pct: 100,
             // Preserve the pre-parity behavior (margins always forced)
             // for existing users; see settings.rs.
             ignore_doc_margins: true,
-            hyph_mode: HyphMode::Off,
+            // Dictionary with Auto language (None = resolved from the
+            // book by the worker), matching rho.sh's default.
+            hyph_mode: HyphMode::Dictionary,
             hyph_language_override: None,
         }
     }
@@ -289,6 +311,19 @@ impl Engine {
                 i32::from(t.word_spacing_pct),
                 if t.ignore_doc_margins { 1 } else { 0 },
             );
+        }
+    }
+
+    /// Set font rasterization (antialiasing + hinting; crengine
+    /// `font_antialiasing_t` / `hinting_mode_t` values, -1 = unchanged).
+    /// The mode persists on the book: the C++ wrapper re-sends it on
+    /// every `set_typography`, so call this once per quality change
+    /// (the worker derives it from `ConvertSettings.quality` on every
+    /// run, before pagination). Repaginate after changing it —
+    /// hinting can affect glyph metrics.
+    pub fn set_rendering(&mut self, font_antialiasing: i32, font_hinting: i32) {
+        unsafe {
+            xtc_book_set_rendering(self.book, font_antialiasing, font_hinting);
         }
     }
 
@@ -763,6 +798,91 @@ mod tests {
         // unaffected (registration is by path; remove our files).
         let _ = std::fs::remove_file(assets.font_dir.join("custom-zora-test.ttf"));
         let _ = std::fs::remove_file(assets.font_dir.join("custom-zora-test-italic.ttf"));
+    }
+
+    /// (mid-gray edge pixels 8..=247, solid-black pixels <16) of a page.
+    fn gray_stats(buf: &[u8]) -> (f64, f64) {
+        let n = buf.len() as f64;
+        let mid = buf.iter().filter(|&&p| (8..=247).contains(&p)).count() as f64 / n;
+        let solid = buf.iter().filter(|&&p| p < 16).count() as f64 / n;
+        (mid, solid)
+    }
+
+    #[test]
+    fn aa_none_bytecode_hinting_renders_solid_text() {
+        // Readability regression (rho.sh fast mode): with AA on, glyph
+        // edges rasterize as mid-gray that the 1-bit threshold clips
+        // into thin spindly strokes. AA none + bytecode hinting must
+        // render the same text page with (a) far fewer mid-gray pixels
+        // and (b) a higher solid-black fraction, and (c) the mode must
+        // survive a subsequent set_typography (the wrapper re-sends
+        // the stored mode on every typography apply).
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device::X4);
+        // Pages are rendered SEQUENTIALLY from 0 (as the worker does):
+        // crengine renders a cold page differently (the fixture's
+        // text comes out gray when its page is drawn first), so every
+        // capture below walks 0..=idx and keeps the last buffer.
+        let render_through = |e: &mut Engine, idx: usize| -> Vec<u8> {
+            let mut buf = Vec::new();
+            for i in 0..=idx {
+                buf = e.render_page(i).unwrap().unwrap().to_vec();
+            }
+            buf
+        };
+        // First text-only page (no image rects, so no legitimate gray).
+        e.set_typography(&Typography::default());
+        let pages = e.paginate().unwrap();
+        let mut text_page = None;
+        for idx in 0..pages {
+            if e.image_rects(idx).is_empty() {
+                let buf = render_through(&mut e, idx);
+                if buf.iter().any(|&p| p < 128) {
+                    text_page = Some(idx);
+                    break;
+                }
+            }
+        }
+        let idx = text_page.expect("fixture must have a text-only page");
+        let render = |e: &mut Engine, aa: i32, hint: i32| -> Vec<u8> {
+            e.set_typography(&Typography::default());
+            e.set_rendering(aa, hint);
+            e.paginate().unwrap();
+            render_through(e, idx)
+        };
+        let aa_all = render(&mut e, FONT_AA_ALL, FONT_HINTING_AUTOHINT);
+        let aa_none = render(&mut e, FONT_AA_NONE, FONT_HINTING_BYTECODE);
+        let (mid_all, solid_all) = gray_stats(&aa_all);
+        let (mid_none, solid_none) = gray_stats(&aa_none);
+        assert_ne!(aa_all, aa_none, "AA/hinting modes must render differently");
+        assert!(
+            mid_none < mid_all / 5.0,
+            "AA-none mid-gray {mid_none:.4} must be < 1/5 of AA-all {mid_all:.4}"
+        );
+        assert!(
+            solid_none > solid_all,
+            "AA-none solid ink {solid_none:.4} must exceed AA-all {solid_all:.4}"
+        );
+        // Persistence: set_typography alone (no new set_rendering call)
+        // must not revert the stored mode.
+        e.set_typography(&Typography::default());
+        e.paginate().unwrap();
+        let after_typo = render_through(&mut e, idx);
+        assert_eq!(
+            after_typo, aa_none,
+            "rendering mode must persist across set_typography"
+        );
+    }
+
+    #[test]
+    fn typography_defaults_are_readable() {
+        // New-install defaults: don't force justification (Default
+        // alignment) and hyphenate with the book's dictionary.
+        let t = Typography::default();
+        assert_eq!(t.alignment, -1);
+        assert_eq!(t.hyph_mode, HyphMode::Dictionary);
+        assert_eq!(t.hyph_language_override, None);
     }
 
     #[test]

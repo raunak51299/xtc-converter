@@ -64,6 +64,11 @@ struct XtcBookImpl {
     std::string initial_font_face;
     std::string initial_align_macro;
     int initial_margins[4] = {8, 8, 8, 8}; // top, bottom, left, right
+    // Font rasterization mode last set via xtc_book_set_rendering
+    // (-1 = never set; engine defaults apply). Re-sent on every
+    // set_typography so the mode persists across typography applies.
+    int font_antialiasing = -1;
+    int font_hinting = -1;
 };
 
 // Register .ttf/.ttc/.otf files found directly inside `dir`
@@ -530,6 +535,16 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
         HyphMan::activateDictionary(lString32(HYPH_DICT_ID_NONE));
     }
     // hyph_language == NULL: leave hyphenation settings unchanged.
+    // Re-send the stored rasterization mode on EVERY typography
+    // apply: AA/hinting live on the process-global font manager, so
+    // without this a later propsApply (ours or the view's) could
+    // leave a stale mode from another book/run in effect.
+    if (b->font_antialiasing >= 0) {
+        props->setInt(PROP_FONT_ANTIALIASING, b->font_antialiasing);
+    }
+    if (b->font_hinting >= 0) {
+        props->setInt(PROP_FONT_HINTING, b->font_hinting);
+    }
     applyProps(b->view, props);
     if (alignment_sent) {
         // Regenerate the stylesheet with the new literal alignment:
@@ -539,6 +554,32 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
         std::string align_value = align_css ? align_css : b->initial_align_macro;
         b->view->setStyleSheet(makeViewStylesheet(align_value));
     }
+    b->last_page.clear();
+}
+
+void xtc_book_set_rendering(XtcBook* book, int font_antialiasing, int font_hinting) {
+    if (!book) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view) {
+        return;
+    }
+    if (font_antialiasing >= 0) {
+        b->font_antialiasing = font_antialiasing;
+    }
+    if (font_hinting >= 0) {
+        b->font_hinting = font_hinting;
+    }
+    CRPropRef props = LVCreatePropsContainer();
+    if (b->font_antialiasing >= 0) {
+        props->setInt(PROP_FONT_ANTIALIASING, b->font_antialiasing);
+    }
+    if (b->font_hinting >= 0) {
+        props->setInt(PROP_FONT_HINTING, b->font_hinting);
+    }
+    applyProps(b->view, props);
     b->last_page.clear();
 }
 

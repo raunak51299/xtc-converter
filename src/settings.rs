@@ -99,12 +99,16 @@ impl Default for Settings {
             alignment: i16::from(typo.alignment),
             ignore_doc_margins: typo.ignore_doc_margins,
             orientation: 0,
-            hyphenation: false,
-            hyph_mode: 0,
+            hyphenation: typo.hyph_mode != HyphMode::Off,
+            hyph_mode: typo.hyph_mode as u8,
             hyph_language_override: None,
             negative: false,
             dither: true,
-            dither_strength: 1.0,
+            // 70% matches rho.sh / the web app default. Only the
+            // fresh-install default changes; a persisted file's
+            // stored value wins on load (serde fills missing fields
+            // from here, present fields are never overridden).
+            dither_strength: 0.7,
             compress: false,
             window_width: 1100.0,
             window_height: 760.0,
@@ -357,6 +361,43 @@ mod tests {
         );
         assert_eq!(cs.orientation, 2);
         assert!(cs.negative);
+    }
+
+    #[test]
+    fn new_install_defaults_are_readable() {
+        // Fresh-install defaults: Default alignment (no forced
+        // justify), dictionary hyphenation with Auto language, and
+        // 70% dither strength (rho.sh / web app parity).
+        let s = Settings::default();
+        assert_eq!(s.alignment, -1);
+        assert!(s.hyphenation);
+        assert_eq!(s.hyph_mode, 1);
+        assert_eq!(s.hyph_language_override, None);
+        let cs = s.to_convert_settings();
+        assert_eq!(cs.typography.alignment, -1);
+        assert_eq!(cs.typography.hyph_mode, HyphMode::Dictionary);
+        assert_eq!(cs.dither_strength, 0.7);
+        // JSON roundtrip at the new defaults.
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn stored_values_win_over_new_defaults() {
+        // An existing install's saved file loads unchanged: stored
+        // alignment/hyphenation/dither values are never migrated.
+        let s: Settings = serde_json::from_str(
+            r#"{"alignment":3,"hyphenation":false,"hyph_mode":0,"dither_strength":1.0}"#,
+        )
+        .unwrap();
+        assert_eq!(s.alignment, 3);
+        assert_eq!(s.hyph_mode, 0);
+        assert!(!s.hyphenation);
+        let cs = s.to_convert_settings();
+        assert_eq!(cs.typography.alignment, 3);
+        assert_eq!(cs.typography.hyph_mode, HyphMode::Off);
+        assert_eq!(cs.dither_strength, 1.0);
     }
 
     #[test]

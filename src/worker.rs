@@ -590,6 +590,22 @@ fn run_conversion(
     let book_language = engine.metadata().language;
     resolve_hyph_language(&mut typo, &book_language);
     engine.set_typography(&typo);
+    // Rasterization derived from the output quality (rho.sh parity,
+    // verified in x4converter.rho.sh/index.html's quality handler):
+    // fast/1-bit = AA none + native (bytecode) hinting, so glyphs come
+    // out solid black instead of thin gray clipped by the 1-bit
+    // threshold; HQ/2-bit = AA all + AUTOHINT — which is also
+    // crengine's unconfigured default, so 2-bit renders stay
+    // pixel-identical to pre-fix ones (measured: bytecode hinting in
+    // 2-bit mode changed 7.5% of Martian p3 pixels, so it is NOT used
+    // there). Applied on EVERY run (Open and Apply alike) before
+    // pagination, and the wrapper re-sends it on each set_typography,
+    // so it cannot drift between runs on the same engine.
+    let (font_antialiasing, font_hinting) = match settings.quality {
+        Quality::OneBit => (crate::engine::FONT_AA_NONE, crate::engine::FONT_HINTING_BYTECODE),
+        Quality::TwoBit => (crate::engine::FONT_AA_ALL, crate::engine::FONT_HINTING_AUTOHINT),
+    };
+    engine.set_rendering(font_antialiasing, font_hinting);
 
     // Paginate before reading the TOC so chapter start pages describe
     // the current layout; the event order is still Opened, Paginated.
@@ -719,22 +735,21 @@ fn run_conversion(
 
         if settings.dither && !rects.is_empty() {
             // Image areas only (incl. the generated cover page, whose
-            // rect is the full page): full-strength unclamped-error
-            // Floyd–Steinberg preserves image tones. Text outside
-            // rects is plain-quantized in dither_rects_only, so no
-            // text combing. An empty rect list means a text-only
-            // page (real rects now) — NOT a whole-page dither.
-            // (settings.dither_strength is retained for settings
-            // compatibility; image rects always use strength 1.0,
-            // since partial-strength diffusion systematically loses
-            // mid-gray image tones.)
+            // rect is the full page): unclamped-error Floyd–Steinberg
+            // at the user's dither strength (0..=1; lower strengths
+            // diffuse only part of the quantization error, losing
+            // some mid-gray — the slider is the user's choice now).
+            // Text outside rects is plain-quantized in
+            // dither_rects_only, so no text combing at any strength.
+            // An empty rect list means a text-only page (real rects
+            // now) — NOT a whole-page dither.
             dither_rects_only(
                 &mut gray,
                 width as usize,
                 height as usize,
                 &rects,
                 levels,
-                1.0,
+                settings.dither_strength.clamp(0.0, 1.0),
             );
         }
         // With dithering disabled (or no image rects on the page) the
@@ -1096,6 +1111,86 @@ mod tests {
             pages.iter().all(|d| d.starts_with(b"XTH\0")),
             "2-bit rerun must produce XTH pages"
         );
+    }
+
+    #[test]
+    fn dither_strength_affects_only_image_rects() {
+        // Strength is real now (slider): inside the rect, 1.0 must
+        // reproduce the true mid-gray coverage (dark fraction ~ mean)
+        // more closely than 0.3; outside the rect both strengths must
+        // be byte-identical plain quantization (text never dithers).
+        let (w, h) = (32usize, 16usize);
+        let mut base = vec![255u8; w * h];
+        // Mid-gray (170) block = the "image rect" on the left half.
+        for row in base.chunks_mut(w).take(8) {
+            for p in row.iter_mut().take(16) {
+                *p = 170;
+            }
+        }
+        // Black text pixels on the right half (outside the rect).
+        for i in 0..base.len() {
+            if i % w >= 24 && i % 3 == 0 {
+                base[i] = 0;
+            }
+        }
+        let rects = vec![Rect { x: 0, y: 0, w: 16, h: 8 }];
+        let run = |strength: f32| {
+            let mut g = base.clone();
+            dither_rects_only(&mut g, w, h, &rects, 2, strength);
+            g
+        };
+        let lo = run(0.3);
+        let hi = run(1.0);
+        assert_ne!(lo, hi, "strength 0.3 vs 1.0 must differ inside rects");
+        // Outside rects: identical at both strengths.
+        for y in 0..h {
+            for x in 16..w {
+                assert_eq!(lo[y * w + x], hi[y * w + x], "outside rect at ({x},{y})");
+            }
+        }
+        // Direction: true gray 170 ≈ 33% ink; full-strength FS gets
+        // closer to that than the partial-strength diffusion.
+        let dark_frac = |g: &[u8]| {
+            g[..8 * w]
+                .iter()
+                .filter(|&&p| p < 128)
+                .count() as f64
+                / (8 * w) as f64
+        };
+        let (d_lo, d_hi) = (dark_frac(&lo), dark_frac(&hi));
+        assert!(
+            (d_hi - 1.0 / 3.0).abs() < (d_lo - 1.0 / 3.0).abs(),
+            "full strength dark {d_hi:.3} must be closer to 1/3 than partial {d_lo:.3}"
+        );
+    }
+
+    #[test]
+    fn worker_dither_strength_changes_image_pages_not_text_pages() {
+        // End-to-end on a book with a photographic cover (the mini
+        // fixture's image is strength-invariant: its tones sit far
+        // from the quantization thresholds). Gated on an env-var EPUB
+        // path since the book is not in the repo; the synthetic
+        // dither_rects_only test above covers the mechanism always.
+        // XTC_TEST_DITHER_EPUB=<path to a photographic-cover epub>
+        let Ok(epub) = std::env::var("XTC_TEST_DITHER_EPUB") else { return };
+        let run_pages = |strength: f32| -> Vec<Vec<u8>> {
+            let w = WorkerHandle::spawn();
+            let mut s = ConvertSettings::default();
+            s.dither = true;
+            s.dither_strength = strength;
+            w.send(Command::Apply(s));
+            w.send(Command::Open(PathBuf::from(&epub)));
+            let events = collect_until_done(&w, Duration::from_secs(120));
+            page_datas(&events).into_iter().cloned().collect()
+        };
+        let lo = run_pages(0.3);
+        let hi = run_pages(1.0);
+        assert_eq!(lo.len(), hi.len(), "strength must not change pagination");
+        assert!(lo.len() > 2, "need cover + text pages, got {}", lo.len());
+        assert_ne!(lo[0], hi[0], "cover page must change with strength");
+        // Text page (index 2, the copyright page) has no image rects:
+        // byte-identical across strengths.
+        assert_eq!(lo[2], hi[2], "text page must not change with strength");
     }
 
     #[test]

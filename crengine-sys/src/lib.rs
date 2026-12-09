@@ -48,6 +48,7 @@ extern "C" {
         word_spacing_pct: c_int,
         ignore_doc_margins: c_int,
     );
+    pub fn xtc_book_set_rendering(book: *mut XtcBook, font_antialiasing: c_int, font_hinting: c_int);
     /// Returns 0 on success.
     pub fn xtc_book_paginate(book: *mut XtcBook) -> c_int;
     pub fn xtc_book_page_count(book: *mut XtcBook) -> c_int;
