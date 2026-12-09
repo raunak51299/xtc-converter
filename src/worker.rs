@@ -1,27 +1,43 @@
 //! Background conversion worker: owns the [`Engine`] on its own thread,
 //! consumes [`Command`]s and emits [`Event`]s.
 //!
-//! The worker thread processes one command at a time. `Cancel` is the
-//! exception: [`WorkerHandle::send`] sets the shared `AtomicBool`
-//! immediately, so a conversion in progress (which checks the flag before
-//! every page) stops promptly instead of waiting for its command to be
-//! dequeued; the queued `Cancel` command itself is then a no-op. Sending
-//! `Open`/`Apply` clears the flag, starting a fresh run.
+//! The worker thread processes one command at a time. Cancellation uses
+//! a generation counter: every `Open`/`Apply` sent is assigned the next
+//! run id at send time, and a `Cancel` records that id as cancelled —
+//! immediately, in [`WorkerHandle::send`], so a conversion in progress
+//! (which checks its own run id before every page) stops promptly.
+//! A `Cancel` therefore applies to the most recently sent `Open`/
+//! `Apply` run only: a stale queued `Cancel` can never abort a later
+//! run (different id), and sending a new `Open`/`Apply` after `Cancel`
+//! never resurrects an older run (its id is already recorded
+//! cancelled). The queued `Cancel` command itself is a no-op when
+//! dequeued; its effect was applied at send time.
 //!
 //! `Apply` re-runs pagination/rendering with the new settings. Applies
 //! that are already queued when one is about to run are coalesced:
 //! only the newest consecutive `Apply` is executed.
+//!
+//! Event contract (see the `Event`/`Command` variants): an `Open`/
+//! `Apply` run ends with `Done` (after `Error` on failure, or alone on
+//! cancel); an `Export` ends with `Exported` or `Error` and is *not*
+//! followed by `Done`; `Opened` is re-emitted on every run as an
+//! idempotent metadata/TOC refresh; `Apply` with no book open and an
+//! idle `Cancel` emit nothing.
 
 use crate::assets::Assets;
 use crate::engine::{BookMetadata, Device, Engine, Rect, Typography};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xtc_core::container::{self, PageFormat};
 
-/// Encoded pages produced by the most recent conversion run.
+/// Encoded pages from one conversion run.
+///
+/// The worker only ever stores a `PageSet` (in its exportable state)
+/// after a run completes successfully; a cancelled or failed run's
+/// partial pages are discarded, never swapped in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageSet {
     pub pages: Vec<Vec<u8>>,
@@ -76,9 +92,21 @@ impl Default for ConvertSettings {
 #[allow(dead_code)] // Apply/Export are sent by the app (Task 10), not yet by tests here.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Open a book and start a conversion run (new cancel generation:
+    /// a `Cancel` sent before this `Open` does not affect it). The run
+    /// ends with [`Event::Done`] (after [`Event::Error`] on failure).
     Open(PathBuf),
+    /// Replace the conversion settings and re-run if a book is open.
+    /// With no book open, only the settings are stored and no event is
+    /// emitted. Pending `Apply`s are coalesced (newest wins).
     Apply(ConvertSettings),
+    /// Export the last successfully completed run. Terminal event is
+    /// [`Event::Exported`] or [`Event::Error`]; no `Done` follows.
     Export(PathBuf),
+    /// Cancel the most recently sent `Open`/`Apply` run. Applied at
+    /// send time via the generation counter; the queued command itself
+    /// is a no-op. Cancelling with no run active or queued emits no
+    /// event.
     Cancel,
 }
 
@@ -86,47 +114,101 @@ pub enum Command {
 #[allow(dead_code)] // Payload fields are read by the app (Task 10), not yet here.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// A run has opened/paginated a book. Re-emitted on every `Apply`
+    /// rerun (settings can change pagination and TOC pages): handlers
+    /// must treat it as an idempotent metadata/TOC refresh — update
+    /// stored metadata/TOC and clamp the current page, do not reset
+    /// navigation to page 1.
     Opened {
         metadata: BookMetadata,
         toc: Vec<TocChapter>,
     },
-    Page {
-        index: usize,
-        data: Vec<u8>,
-    },
-    Paginated {
-        page_count: usize,
-    },
-    Progress {
-        done: usize,
-        total: usize,
-    },
+    /// One encoded page (XTG/XTH bytes including header), streamed
+    /// during a run before its `Progress` event.
+    Page { index: usize, data: Vec<u8> },
+    /// Pagination finished; `page_count` `Page` events follow unless
+    /// the run is cancelled or fails. The run ends with `Done` (after
+    /// `Error` on failure).
+    Paginated { page_count: usize },
+    /// Emitted after each `Page`; `done` pages of `total` are complete.
+    Progress { done: usize, total: usize },
+    /// Terminal event of a successful `Export`: the file was written.
+    /// No `Done` follows an export — dismiss export progress on this
+    /// (or on `Error`) instead.
     Exported(PathBuf),
+    /// Terminal event of a failed `Export` (no `Done` follows), or a
+    /// failure inside an `Open`/`Apply` run (where `Done` follows
+    /// immediately after).
     Error(String),
+    /// Terminal event of an `Open`/`Apply` run: success, failure
+    /// (after `Error`), or cancel. Not emitted for `Export`, for
+    /// `Apply` with no book open, or for an idle `Cancel`.
     Done,
+}
+
+/// Shared cancellation state (generation counter).
+///
+/// `next_run_id` is bumped by [`WorkerHandle::send`] for every
+/// `Open`/`Apply`; that run's id travels with the queued command. A
+/// `Cancel` records the most recently assigned id in
+/// `cancelled_run_id`. A run checks only its own id, so cancellation
+/// can neither leak into a later run nor be undone by one.
+struct CancelState {
+    next_run_id: u64,
+    cancelled_run_id: u64,
+}
+
+impl CancelState {
+    fn new() -> Self {
+        CancelState {
+            next_run_id: 0,
+            cancelled_run_id: 0,
+        }
+    }
+
+    fn is_cancelled(&self, run_id: u64) -> bool {
+        run_id != 0 && self.cancelled_run_id == run_id
+    }
+}
+
+fn lock_cancel(state: &Mutex<CancelState>) -> std::sync::MutexGuard<'_, CancelState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run_cancelled(cancel: &Mutex<CancelState>, run_id: u64) -> bool {
+    lock_cancel(cancel).is_cancelled(run_id)
+}
+
+/// A queued command plus the run id assigned at send time (0 for
+/// `Export`/`Cancel`, which start no run of their own).
+struct QueuedCommand {
+    run_id: u64,
+    command: Command,
 }
 
 /// Handle to the background worker thread.
 pub struct WorkerHandle {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<QueuedCommand>,
     rx: Mutex<mpsc::Receiver<Event>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Mutex<CancelState>>,
 }
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        // Stop any conversion in progress; the command channel closing
-        // (tx dropped with this handle) ends the worker thread.
-        self.cancel.store(true, Ordering::SeqCst);
+        // Cancel the latest run so a conversion in progress stops; the
+        // command channel closing (tx dropped with this handle) then
+        // ends the worker thread.
+        let mut state = lock_cancel(&self.cancel);
+        state.cancelled_run_id = state.next_run_id;
     }
 }
 
 impl WorkerHandle {
     /// Spawn the worker thread with default conversion settings.
     pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Mutex::new(CancelState::new()));
         let thread_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || worker_main(cmd_rx, ev_tx, thread_cancel));
         WorkerHandle {
@@ -136,17 +218,29 @@ impl WorkerHandle {
         }
     }
 
-    /// Send a command. `Cancel` sets the shared cancel flag immediately;
-    /// `Open`/`Apply` clear it so the new run is not aborted by an
-    /// earlier cancel.
+    /// Send a command. `Open`/`Apply` are assigned the next run id;
+    /// `Cancel` immediately records the most recently assigned run id
+    /// as cancelled (see the module docs for the generation semantics).
     pub fn send(&self, cmd: Command) {
-        match &cmd {
-            Command::Cancel => self.cancel.store(true, Ordering::SeqCst),
-            Command::Open(_) | Command::Apply(_) => self.cancel.store(false, Ordering::SeqCst),
-            Command::Export(_) => {}
-        }
+        let run_id = {
+            let mut state = lock_cancel(&self.cancel);
+            match &cmd {
+                Command::Open(_) | Command::Apply(_) => {
+                    state.next_run_id = state.next_run_id.saturating_add(1);
+                    state.next_run_id
+                }
+                Command::Cancel => {
+                    state.cancelled_run_id = state.next_run_id;
+                    0
+                }
+                Command::Export(_) => 0,
+            }
+        };
         // If the worker thread has exited there is nobody to notify.
-        let _ = self.tx.send(cmd);
+        let _ = self.tx.send(QueuedCommand {
+            run_id,
+            command: cmd,
+        });
     }
 
     /// Non-blocking: return and remove all events queued so far.
@@ -165,8 +259,20 @@ struct State {
     engine: Option<Engine>,
     assets: Option<Assets>,
     settings: ConvertSettings,
-    page_set: PageSet,
-    metadata: Option<BookMetadata>,
+    /// The last *successfully completed* run, exportable as-is: its
+    /// pages, encoding quality, metadata, and TOC all describe the
+    /// same conversion. `None` until a run completes (and after the
+    /// book is cleared). A cancelled/failed rerun never touches it, so
+    /// export can never see truncated pages or a format tag that
+    /// disagrees with the stored pages.
+    completed: Option<CompletedBook>,
+}
+
+/// A finished conversion, kept for export.
+struct CompletedBook {
+    pages: PageSet,
+    quality: Quality,
+    metadata: BookMetadata,
     toc: Vec<TocChapter>,
 }
 
@@ -176,17 +282,13 @@ impl State {
             engine: None,
             assets: None,
             settings: ConvertSettings::default(),
-            page_set: PageSet::default(),
-            metadata: None,
-            toc: Vec::new(),
+            completed: None,
         }
     }
 
     fn clear_book(&mut self) {
         self.engine = None;
-        self.page_set = PageSet::default();
-        self.metadata = None;
-        self.toc.clear();
+        self.completed = None;
     }
 }
 
@@ -194,58 +296,79 @@ fn emit(tx: &mpsc::Sender<Event>, event: Event) {
     let _ = tx.send(event);
 }
 
-fn worker_main(rx: mpsc::Receiver<Command>, ev_tx: mpsc::Sender<Event>, cancel: Arc<AtomicBool>) {
+fn worker_main(
+    rx: mpsc::Receiver<QueuedCommand>,
+    ev_tx: mpsc::Sender<Event>,
+    cancel: Arc<Mutex<CancelState>>,
+) {
     let mut state = State::new();
     // Commands received while coalescing Applies or otherwise pulled
     // off the channel early; drained before blocking on `rx` again.
-    let mut pending: VecDeque<Command> = VecDeque::new();
+    let mut pending: VecDeque<QueuedCommand> = VecDeque::new();
 
-    while let Some(cmd) = next_command(&rx, &mut pending) {
-        match cmd {
-            // The flag was already set by WorkerHandle::send; a queued
-            // Cancel needs no further action.
-            Command::Cancel => cancel.store(true, Ordering::SeqCst),
-            Command::Open(path) => handle_open(&mut state, &path, &ev_tx, &cancel),
+    while let Some(queued) = next_command(&rx, &mut pending) {
+        let QueuedCommand { run_id, command } = queued;
+        match command {
+            // No-op: the cancellation was already recorded against its
+            // target run id at send time. Setting anything here would
+            // let a stale queued Cancel abort a newer run.
+            Command::Cancel => {}
+            Command::Open(path) => handle_open(&mut state, &path, &ev_tx, &cancel, run_id),
             Command::Apply(settings) => {
                 // Coalesce: pull everything that is already queued and
-                // keep only the newest of a run of consecutive Applies.
-                // Non-Apply commands keep their position afterwards.
+                // keep only the newest of a run of consecutive Applies
+                // (with its run id). Non-Apply commands keep their
+                // position afterwards.
                 while let Ok(queued) = rx.try_recv() {
                     pending.push_back(queued);
                 }
-                let mut newest = settings;
-                while matches!(pending.front(), Some(Command::Apply(_))) {
-                    if let Some(Command::Apply(s)) = pending.pop_front() {
-                        newest = s;
+                let mut newest = (run_id, settings);
+                while matches!(pending.front().map(|q| &q.command), Some(Command::Apply(_))) {
+                    if let Some(QueuedCommand {
+                        run_id: id,
+                        command: Command::Apply(s),
+                    }) = pending.pop_front()
+                    {
+                        newest = (id, s);
                     }
                 }
-                state.settings = newest;
+                let (run_id, settings) = newest;
+                state.settings = settings;
                 if state.engine.is_some() {
                     run_conversion(
                         &mut state.engine,
-                        &mut state.page_set,
-                        &mut state.metadata,
-                        &mut state.toc,
+                        &mut state.completed,
                         &state.settings,
                         &ev_tx,
                         &cancel,
+                        run_id,
                     );
                 }
-                // With no book open, Apply only stores the settings.
+                // With no book open, Apply only stores the settings
+                // (and emits no event).
             }
             Command::Export(path) => do_export(&state, &path, &ev_tx),
         }
     }
 }
 
-fn next_command(rx: &mpsc::Receiver<Command>, pending: &mut VecDeque<Command>) -> Option<Command> {
+fn next_command(
+    rx: &mpsc::Receiver<QueuedCommand>,
+    pending: &mut VecDeque<QueuedCommand>,
+) -> Option<QueuedCommand> {
     if let Some(cmd) = pending.pop_front() {
         return Some(cmd);
     }
     rx.recv().ok()
 }
 
-fn handle_open(state: &mut State, path: &Path, ev_tx: &mpsc::Sender<Event>, cancel: &AtomicBool) {
+fn handle_open(
+    state: &mut State,
+    path: &Path,
+    ev_tx: &mpsc::Sender<Event>,
+    cancel: &Mutex<CancelState>,
+    run_id: u64,
+) {
     if state.assets.is_none() {
         match Assets::prepare() {
             Ok(assets) => state.assets = Some(assets),
@@ -261,9 +384,9 @@ fn handle_open(state: &mut State, path: &Path, ev_tx: &mpsc::Sender<Event>, canc
     match Engine::open(path, assets) {
         Ok(engine) => {
             state.engine = Some(engine);
-            state.page_set = PageSet::default();
-            state.metadata = None;
-            state.toc.clear();
+            // A different book: the previous book's completed pages
+            // are not exportable under it.
+            state.completed = None;
         }
         Err(e) => {
             state.clear_book();
@@ -274,26 +397,29 @@ fn handle_open(state: &mut State, path: &Path, ev_tx: &mpsc::Sender<Event>, canc
     }
     run_conversion(
         &mut state.engine,
-        &mut state.page_set,
-        &mut state.metadata,
-        &mut state.toc,
+        &mut state.completed,
         &state.settings,
         ev_tx,
         cancel,
+        run_id,
     );
 }
 
 /// Paginate with the current settings and render+encode every page,
 /// emitting `Opened`, `Paginated`, then `Page`/`Progress` per page and
 /// finally `Done` (also after an `Error` or a cancel).
+///
+/// The new pages/metadata/TOC are built locally and swapped into
+/// `completed` (together with the run's quality) only when the whole
+/// run succeeds; a cancel or error discards them and leaves the
+/// previous completed book untouched.
 fn run_conversion(
     engine: &mut Option<Engine>,
-    page_set: &mut PageSet,
-    metadata: &mut Option<BookMetadata>,
-    toc: &mut Vec<TocChapter>,
+    completed: &mut Option<CompletedBook>,
     settings: &ConvertSettings,
     ev_tx: &mpsc::Sender<Event>,
-    cancel: &AtomicBool,
+    cancel: &Mutex<CancelState>,
+    run_id: u64,
 ) {
     // Snapshot: a queued Apply must not change this run mid-book.
     let settings = settings.clone();
@@ -327,24 +453,18 @@ fn run_conversion(
             start_page: e.start_page.saturating_add(1),
         })
         .collect();
-    *metadata = Some(meta.clone());
-    *toc = chapters.clone();
     emit(
         ev_tx,
         Event::Opened {
-            metadata: meta,
-            toc: chapters,
+            metadata: meta.clone(),
+            toc: chapters.clone(),
         },
     );
     emit(ev_tx, Event::Paginated { page_count });
 
     let width = settings.device.width;
     let height = settings.device.height;
-    *page_set = PageSet {
-        pages: Vec::new(),
-        width,
-        height,
-    };
+    let mut pages: Vec<Vec<u8>> = Vec::with_capacity(page_count);
 
     let levels: u8 = match settings.quality {
         Quality::OneBit => 2,
@@ -352,7 +472,9 @@ fn run_conversion(
     };
 
     for index in 0..page_count {
-        if cancel.load(Ordering::SeqCst) {
+        if run_cancelled(cancel, run_id) {
+            // Discard the partial local build; `completed` still holds
+            // the previous successful run (if any).
             emit(ev_tx, Event::Done);
             return;
         }
@@ -420,7 +542,7 @@ fn run_conversion(
             Quality::OneBit => xtc_core::encode::encode_xtg(width, height, &gray),
             Quality::TwoBit => xtc_core::encode::encode_xth(width, height, &gray),
         };
-        page_set.pages.push(data.clone());
+        pages.push(data.clone());
         emit(ev_tx, Event::Page { index, data });
         emit(
             ev_tx,
@@ -430,6 +552,19 @@ fn run_conversion(
             },
         );
     }
+    // Whole run succeeded: atomically replace the exportable book.
+    // Pages, quality, metadata, and TOC all come from this run, so
+    // export can never mix formats or truncate.
+    *completed = Some(CompletedBook {
+        pages: PageSet {
+            pages,
+            width,
+            height,
+        },
+        quality: settings.quality,
+        metadata: meta,
+        toc: chapters,
+    });
     emit(ev_tx, Event::Done);
 }
 
@@ -517,33 +652,36 @@ fn container_chapters(toc: &[TocChapter], page_count: usize) -> Vec<container::C
 }
 
 fn do_export(state: &State, dest: &Path, ev_tx: &mpsc::Sender<Event>) {
-    if state.page_set.pages.is_empty() {
+    // Only a successfully completed run is exportable. Its snapshot
+    // quality (not the current settings, which may belong to a later
+    // cancelled/failed rerun) determines the container format, so the
+    // format tag always matches the stored pages.
+    let Some(completed) = state.completed.as_ref() else {
+        emit(ev_tx, Event::Error("no pages to export".to_string()));
+        return;
+    };
+    if completed.pages.pages.is_empty() {
         emit(ev_tx, Event::Error("no pages to export".to_string()));
         return;
     }
-    let settings = &state.settings;
-    let format = match settings.quality {
+    let format = match completed.quality {
         Quality::OneBit => PageFormat::Xtg,
         Quality::TwoBit => PageFormat::Xth,
     };
-    let pages: Vec<container::Page> = state
-        .page_set
+    let pages: Vec<container::Page> = completed
+        .pages
         .pages
         .iter()
         .map(|data| container::Page {
-            width: state.page_set.width,
-            height: state.page_set.height,
+            width: completed.pages.width,
+            height: completed.pages.height,
             data: data.clone(),
         })
         .collect();
-    let chapters = container_chapters(&state.toc, pages.len());
+    let chapters = container_chapters(&completed.toc, pages.len());
 
-    let empty = BookMetadata {
-        title: String::new(),
-        author: String::new(),
-        language: String::new(),
-    };
-    let meta = state.metadata.as_ref().unwrap_or(&empty);
+    let meta = &completed.metadata;
+    let settings = &state.settings;
     let title = settings
         .title_override
         .as_deref()
@@ -643,6 +781,56 @@ mod tests {
         events
     }
 
+    fn collect_until<F: Fn(&Event) -> bool>(
+        w: &WorkerHandle,
+        timeout: Duration,
+        pred: F,
+    ) -> Vec<Event> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        loop {
+            let drained = w.drain();
+            let hit = drained.iter().any(&pred);
+            events.extend(drained);
+            if hit || start.elapsed() >= timeout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        events
+    }
+
+    fn collect_until_dones(w: &WorkerHandle, wanted: usize, timeout: Duration) -> Vec<Event> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        loop {
+            events.extend(w.drain());
+            let dones = events.iter().filter(|e| matches!(e, Event::Done)).count();
+            if dones >= wanted || start.elapsed() >= timeout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        events
+    }
+
+    fn paginated_count(events: &[Event]) -> Option<usize> {
+        events.iter().find_map(|e| match e {
+            Event::Paginated { page_count } => Some(*page_count),
+            _ => None,
+        })
+    }
+
+    fn page_datas(events: &[Event]) -> Vec<&Vec<u8>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Page { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn open_paginate_and_render_streams_pages() {
         let w = WorkerHandle::spawn();
@@ -666,5 +854,179 @@ mod tests {
         w.send(Command::Cancel);
         let events = collect_until_done(&w, std::time::Duration::from_secs(60));
         assert!(events.iter().any(|e| matches!(e, Event::Done)));
+    }
+
+    #[test]
+    fn apply_rerun_produces_two_bit_pages() {
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let _ = collect_until_done(&w, Duration::from_secs(60));
+
+        let mut settings = ConvertSettings::default();
+        settings.quality = Quality::TwoBit;
+        settings.dither = true;
+        settings.dither_strength = 0.8;
+        settings.typography.font_size = 20;
+        w.send(Command::Apply(settings));
+        let events = collect_until_done(&w, Duration::from_secs(60));
+
+        let page_count = paginated_count(&events).expect("rerun must paginate");
+        assert!(page_count > 0);
+        let pages = page_datas(&events);
+        assert_eq!(pages.len(), page_count, "rerun must stream every page");
+        assert!(
+            pages.iter().all(|d| d.starts_with(b"XTH\0")),
+            "2-bit rerun must produce XTH pages"
+        );
+    }
+
+    #[test]
+    fn cancel_then_open_still_streams_complete_run() {
+        // Regression: a stale queued Cancel must not abort the next run.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Cancel);
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let events = collect_until_done(&w, Duration::from_secs(60));
+
+        let page_count = paginated_count(&events).expect("open must paginate");
+        assert!(page_count > 0);
+        assert_eq!(
+            page_datas(&events).len(),
+            page_count,
+            "run after Cancel must stream every page, got events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn pending_applies_are_coalesced_to_newest() {
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        // Queued while the Open run is in progress: only the newest
+        // Apply (2-bit) may rerun, exactly once.
+        for (quality, font_size) in [
+            (Quality::OneBit, 18u16),
+            (Quality::OneBit, 24u16),
+            (Quality::TwoBit, 18u16),
+        ] {
+            let mut settings = ConvertSettings::default();
+            settings.quality = quality;
+            settings.typography.font_size = font_size;
+            w.send(Command::Apply(settings));
+        }
+        let events = collect_until_dones(&w, 2, Duration::from_secs(60));
+
+        let paginated: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Paginated { page_count } => Some(*page_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paginated.len(),
+            2,
+            "expected open run + one coalesced rerun: {events:?}"
+        );
+
+        let first_done = events
+            .iter()
+            .position(|e| matches!(e, Event::Done))
+            .unwrap();
+        let rerun_pages = page_datas(&events[first_done + 1..]);
+        assert_eq!(rerun_pages.len(), paginated[1]);
+        assert!(rerun_pages.iter().all(|d| d.starts_with(b"XTH\0")));
+    }
+
+    #[test]
+    fn export_with_no_pages_is_rejected() {
+        let w = WorkerHandle::spawn();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("none.xtc");
+        w.send(Command::Export(dest.clone()));
+        let events = collect_until(&w, Duration::from_secs(60), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Error(m) if m == "no pages to export")),
+            "{events:?}"
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn export_after_cancelled_rerun_keeps_last_complete_book() {
+        // Regression: a cancelled/incomplete rerun must never leave a
+        // truncated or format-mismatched set exportable. The last
+        // COMPLETE run (1-bit here) remains the exportable one.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let first = collect_until_done(&w, Duration::from_secs(60));
+        let page_count = paginated_count(&first).expect("open must paginate");
+        assert_eq!(page_datas(&first).len(), page_count);
+
+        let mut settings = ConvertSettings::default();
+        settings.quality = Quality::TwoBit;
+        w.send(Command::Apply(settings));
+        w.send(Command::Cancel);
+        let _ = collect_until_done(&w, Duration::from_secs(60));
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mini.xtc");
+        w.send(Command::Export(dest.clone()));
+        let events = collect_until(&w, Duration::from_secs(60), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Exported(p) if *p == dest)),
+            "{events:?}"
+        );
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            bytes.starts_with(b"XTC\0"),
+            "export must use the completed run's 1-bit format, not the cancelled rerun's"
+        );
+        let exported_pages = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        assert_eq!(exported_pages, page_count, "export must not be truncated");
+    }
+
+    #[test]
+    fn xtcz_export_unwraps_to_xtc_bytes() {
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let _ = collect_until_done(&w, Duration::from_secs(60));
+
+        let dir = tempfile::tempdir().unwrap();
+        let xtc_path = dir.path().join("mini.xtc");
+        let xtcz_path = dir.path().join("mini.xtcz");
+        for dest in [&xtc_path, &xtcz_path] {
+            w.send(Command::Export(dest.clone()));
+            let events = collect_until(&w, Duration::from_secs(60), |e| {
+                matches!(e, Event::Exported(_) | Event::Error(_))
+            });
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Exported(p) if p == dest)),
+                "{events:?}"
+            );
+        }
+
+        let mut xtc = std::fs::read(&xtc_path).unwrap();
+        let xtcz = std::fs::read(&xtcz_path).unwrap();
+        assert!(xtc.starts_with(b"XTC\0"));
+        assert!(xtcz.starts_with(b"XTZ4"));
+        let mut unwrapped = xtc_core::xtcz::unwrap(&xtcz).unwrap();
+        // Mask create_time (metadata block at 56, field at +240) so the
+        // two exports compare equal even across a 1-second boundary.
+        for bytes in [&mut xtc, &mut unwrapped] {
+            if bytes.len() >= 56 + 244 {
+                bytes[56 + 240..56 + 244].fill(0);
+            }
+        }
+        assert_eq!(unwrapped, xtc);
     }
 }
