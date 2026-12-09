@@ -13,9 +13,23 @@
 //! cancelled). The queued `Cancel` command itself is a no-op when
 //! dequeued; its effect was applied at send time.
 //!
+//! Supersession (final-review I1, part b): sending a newer
+//! `Open`/`Apply` also supersedes every older run still queued or in
+//! progress — the page loop checks before every page whether
+//! `next_run_id` has advanced past its own id and aborts (discarding
+//! the partial build, ending with `Done`) instead of finishing a run
+//! nobody wants any more. This keeps a superseded run from swapping
+//! the exportable book underneath the newer run. (The app side,
+//! part a, additionally tracks how many runs it has in flight and
+//! refuses to start a new `Open`/offer `Export` while any is
+//! outstanding; see `app.rs`.)
+//!
 //! `Apply` re-runs pagination/rendering with the new settings. Applies
 //! that are already queued when one is about to run are coalesced:
-//! only the newest consecutive `Apply` is executed.
+//! only the newest consecutive `Apply` is executed. Each coalesced-
+//! away `Apply` still ends with its own `Done` (emitted immediately,
+//! with no `Opened`/`Paginated`/`Page` events), so the app can count
+//! one terminal `Done` per `Open`/`Apply` it sent that carried a run.
 //!
 //! Event contract (see the `Event`/`Command` variants): an `Open`/
 //! `Apply` run ends with `Done` (after `Error` on failure, or alone on
@@ -153,8 +167,11 @@ pub enum Event {
     /// immediately after).
     Error(String),
     /// Terminal event of an `Open`/`Apply` run: success, failure
-    /// (after `Error`), or cancel. Not emitted for `Export`, for
-    /// `Apply` with no book open, or for an idle `Cancel`.
+    /// (after `Error`), cancel, supersession by a newer run, or an
+    /// `Apply` coalesced away in favour of a newer queued one (for a
+    /// coalesced-away `Apply` this `Done` is the only event). Not
+    /// emitted for `Export`, for `Apply` with no book open, or for an
+    /// idle `Cancel`.
     Done,
 }
 
@@ -181,6 +198,12 @@ impl CancelState {
     fn is_cancelled(&self, run_id: u64) -> bool {
         run_id != 0 && self.cancelled_run_id == run_id
     }
+
+    /// A newer `Open`/`Apply` was sent after this run (its id is no
+    /// longer the most recently assigned one).
+    fn is_superseded(&self, run_id: u64) -> bool {
+        run_id != 0 && self.next_run_id > run_id
+    }
 }
 
 fn lock_cancel(state: &Mutex<CancelState>) -> std::sync::MutexGuard<'_, CancelState> {
@@ -189,6 +212,10 @@ fn lock_cancel(state: &Mutex<CancelState>) -> std::sync::MutexGuard<'_, CancelSt
 
 fn run_cancelled(cancel: &Mutex<CancelState>, run_id: u64) -> bool {
     lock_cancel(cancel).is_cancelled(run_id)
+}
+
+fn run_superseded(cancel: &Mutex<CancelState>, run_id: u64) -> bool {
+    lock_cancel(cancel).is_superseded(run_id)
 }
 
 /// A queued command plus the run id assigned at send time (0 for
@@ -335,14 +362,24 @@ fn worker_main(
                     pending.push_back(queued);
                 }
                 let mut newest = (run_id, settings);
+                let mut dropped = 0usize;
                 while matches!(pending.front().map(|q| &q.command), Some(Command::Apply(_))) {
                     if let Some(QueuedCommand {
                         run_id: id,
                         command: Command::Apply(s),
                     }) = pending.pop_front()
                     {
+                        // The previously-newest Apply is coalesced away.
+                        dropped += 1;
                         newest = (id, s);
                     }
+                }
+                // Every sent run must end with a terminal `Done`, even
+                // one that never starts because it was coalesced away:
+                // the app counts in-flight runs by pairing each sent
+                // Open/Apply with exactly one Done (final review I1a).
+                for _ in 0..dropped {
+                    emit(&ev_tx, Event::Done);
                 }
                 let (run_id, settings) = newest;
                 state.settings = settings;
@@ -465,6 +502,22 @@ fn run_conversion(
         }
     };
 
+    // The container stores the page count in a u16, so a book with
+    // more pages could never be exported. Reject it NOW, before
+    // rendering every page, instead of at build/export time after
+    // the whole run (final review M8).
+    if page_count > u16::MAX as usize {
+        emit(
+            ev_tx,
+            Event::Error(format!(
+                "book has {page_count} pages, exceeding the maximum of {} this format can store",
+                u16::MAX
+            )),
+        );
+        emit(ev_tx, Event::Done);
+        return;
+    }
+
     let meta = engine.metadata();
     // The engine reports 0-based start pages; TocChapter is 1-based.
     let chapters: Vec<TocChapter> = engine
@@ -494,9 +547,12 @@ fn run_conversion(
     };
 
     for index in 0..page_count {
-        if run_cancelled(cancel, run_id) {
+        if run_cancelled(cancel, run_id) || run_superseded(cancel, run_id) {
             // Discard the partial local build; `completed` still holds
-            // the previous successful run (if any).
+            // the previous successful run (if any). Supersession (a
+            // newer Open/Apply already queued) takes the same exit as
+            // cancel: finish promptly instead of completing a run
+            // whose pages/settings are already stale (final review I1b).
             emit(ev_tx, Event::Done);
             return;
         }
@@ -859,6 +915,21 @@ mod tests {
             .filter(|e| matches!(e, Event::Page { .. }))
             .collect();
         assert!(!pages.is_empty());
+        // Fixture page 0 really renders content: decoded pixels must
+        // include both dark text and light background.
+        let first_page = match pages[0] {
+            Event::Page { data, .. } => data,
+            _ => unreachable!("filtered to Page events above"),
+        };
+        let img = crate::preview::page_bytes_to_color_image(first_page).unwrap();
+        assert!(
+            img.pixels.iter().any(|p| p.r() < 128),
+            "fixture page 0 must contain dark pixels"
+        );
+        assert!(
+            img.pixels.iter().any(|p| p.r() >= 128),
+            "fixture page 0 must contain light pixels"
+        );
     }
 
     #[test]
@@ -927,7 +998,9 @@ mod tests {
             settings.typography.font_size = font_size;
             w.send(Command::Apply(settings));
         }
-        let events = collect_until_dones(&w, 2, Duration::from_secs(60));
+        // Terminal Dones: the open run, one per coalesced-away Apply
+        // (two), and the single coalesced rerun.
+        let events = collect_until_dones(&w, 4, Duration::from_secs(60));
 
         let paginated: Vec<usize> = events
             .iter()
@@ -939,7 +1012,8 @@ mod tests {
         assert_eq!(
             paginated.len(),
             2,
-            "expected open run + one coalesced rerun: {events:?}"
+            "expected open run + one coalesced rerun, got {} paginations",
+            paginated.len()
         );
 
         let first_done = events
@@ -1090,5 +1164,43 @@ mod tests {
         };
         assert_eq!(field(0, 128), "Edited Title");
         assert_eq!(field(128, 64), "Edited Author");
+    }
+
+    #[test]
+    fn superseded_open_aborts_before_streaming_complete_set() {
+        // Regression (final review I1b): a newer queued Open supersedes
+        // the run ahead of it in the FIFO. The superseded run must abort
+        // (its Done arrives after FEWER pages than it paginated) instead
+        // of completing and swapping the exportable book underneath the
+        // newer run, and the newer run must then stream completely.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let events = collect_until_dones(&w, 2, Duration::from_secs(60));
+
+        let paginated: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Paginated { page_count } => Some(*page_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paginated.len(), 2, "both opens must paginate");
+        let first_done = events
+            .iter()
+            .position(|e| matches!(e, Event::Done))
+            .expect("first run must end with Done");
+        let superseded_pages = page_datas(&events[..first_done]).len();
+        assert!(
+            superseded_pages < paginated[0],
+            "superseded run streamed {superseded_pages} of {} pages; \
+             it must abort as soon as the newer run is queued",
+            paginated[0]
+        );
+        assert_eq!(
+            page_datas(&events[first_done + 1..]).len(),
+            paginated[1],
+            "the newer (superseding) run must stream every page"
+        );
     }
 }

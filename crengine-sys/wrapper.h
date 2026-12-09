@@ -13,8 +13,10 @@ typedef struct { int x, y, w, h; } XtcRect;
 XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* hyph_dir);
 void     xtc_book_close(XtcBook* book);
 void     xtc_book_set_screen(XtcBook* book, int width, int height, int dpi);
-/* alignment: 0=left, 1=center, 2=right, 3=justify. font_face/hyph_language
- * may be NULL or "". Numeric fields <= 0 are left unchanged. */
+/* alignment: 0=left, 1=center, 2=right, 3=justify. font_face may be
+ * NULL or "" (unchanged). hyph_language: NULL = unchanged, "" =
+ * hyphenation DISABLED, non-empty = enabled for that language.
+ * Numeric fields <= 0 are left unchanged. */
 void     xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size,
                                  int line_spacing_pct, int margin_top, int margin_bottom,
                                  int margin_left, int margin_right, int alignment,

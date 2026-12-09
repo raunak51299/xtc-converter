@@ -143,9 +143,13 @@ impl Engine {
         }
     }
 
-    /// Apply typography settings. A `font_face`/`hyph_language` containing
-    /// an interior NUL is sent as "" (leaving the engine's current value
-    /// unchanged) because this method cannot return an error.
+    /// Apply typography settings. `hyph_language: None` is sent as ""
+    /// to the C++ wrapper, which treats "" as an explicit *disable*
+    /// (clears hyphenation; see `wrapper.cpp`), so unchecking
+    /// hyphenation really turns it off even on an engine where it was
+    /// previously on. A `font_face`/`hyph_language` containing an
+    /// interior NUL falls back the same way ("" = font face unchanged,
+    /// hyphenation off) because this method cannot return an error.
     pub fn set_typography(&mut self, t: &Typography) {
         let face = CString::new(t.font_face.as_str()).unwrap_or_default();
         let hyph = match &t.hyph_language {
@@ -225,7 +229,10 @@ impl Engine {
     /// Table of contents, in document order. `start_page` is 0-based.
     pub fn toc(&mut self) -> Vec<TocEntry> {
         const TITLE_STRIDE: usize = 256;
-        const CAPACITY: usize = 256;
+        // Raised from 256 (final review M9): large books can carry
+        // thousands of TOC entries; parsing below stays bounds-safe
+        // (`n` is clamped to CAPACITY before indexing either buffer).
+        const CAPACITY: usize = 4096;
         let mut titles = vec![0u8; CAPACITY * TITLE_STRIDE];
         let mut pages = vec![0i32; CAPACITY];
         let n = unsafe {
@@ -325,6 +332,16 @@ mod tests {
         assert!(pages > 0);
         let buf = e.render_page(0).unwrap().unwrap();
         assert_eq!(buf.len(), 480 * 800);
+        // The fixture page really renders content: both dark text
+        // pixels and light background pixels somewhere on page 0.
+        assert!(
+            buf.iter().any(|&p| p < 128),
+            "page 0 must contain dark pixels"
+        );
+        assert!(
+            buf.iter().any(|&p| p >= 128),
+            "page 0 must contain light pixels"
+        );
     }
 
     #[test]
@@ -337,6 +354,50 @@ mod tests {
         assert_eq!(meta.language, "en");
         let toc = e.toc();
         assert_eq!(toc.len(), 2);
+    }
+
+    #[test]
+    fn hyphenation_off_after_on_changes_rendering() {
+        // Regression (final review I2): hyphenation off after it was on
+        // (same Engine instance) must actually disable hyphenation.
+        // `None` is sent to the C++ wrapper as "" (disable), not as
+        // "leave unchanged", so the OFF render must differ from the ON
+        // render, and turning it back on must reproduce the ON render
+        // exactly (proving the difference is the toggle, not drift).
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        // Narrow column + large-ish justified text so long words are
+        // hyphenated when the English patterns are active.
+        e.set_device(Device {
+            width: 240,
+            height: 800,
+            dpi: 220,
+        });
+        let mut typo = Typography {
+            font_size: 20,
+            ..Typography::default()
+        };
+        let render0 = |e: &mut Engine, t: &Typography| -> Vec<u8> {
+            e.set_typography(t);
+            e.paginate().unwrap();
+            e.render_page(0).unwrap().unwrap().to_vec()
+        };
+
+        typo.hyph_language = Some("en".to_string());
+        let on = render0(&mut e, &typo);
+        typo.hyph_language = None;
+        let off = render0(&mut e, &typo);
+        assert_ne!(
+            on, off,
+            "hyphenation OFF after ON (same engine) must change the rendering"
+        );
+
+        typo.hyph_language = Some("en".to_string());
+        let on_again = render0(&mut e, &typo);
+        assert_eq!(
+            on, on_again,
+            "re-enabling hyphenation must reproduce the ON render exactly"
+        );
     }
 
     #[test]

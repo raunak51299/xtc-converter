@@ -86,6 +86,14 @@ void ensureEngineInit(const char* font_dir, const char* hyph_dir) {
         registerFontsInDir("C:/Windows/Fonts");
     }
     std::string hd = hyph_dir ? hyph_dir : "";
+    // HyphDictionaryList::open() only scans the directory when the path
+    // ends with '/' or '\\' (it concatenates `hyphDirectory + name` for
+    // each entry); without the trailing separator no dictionary is
+    // ever loaded and hyphenation silently falls back to @algorithm.
+    // The Rust side passes a bare directory path, so add it here.
+    if (!hd.empty() && hd.back() != '/' && hd.back() != '\\') {
+        hd += "/";
+    }
     if (!g_hyph_inited || hd != g_hyph_dir_inited) {
         HyphMan::initDictionaries(lString32(Utf8ToUnicode(lString8(hd.c_str()))));
         g_hyph_dir_inited = hd;
@@ -273,14 +281,37 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
         props->setString("styles.def.align", align_css);
     }
     if (hyph_language && hyph_language[0]) {
+        // Enable hyphenation for `hyph_language`.
         props->setString(PROP_TEXTLANG_MAIN_LANG, hyph_language);
+        props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, true);
         // Best-effort: also activate a matching dictionary by id.
         std::string lang(hyph_language);
         std::string lower = lang;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return (char)std::tolower(c); });
-        HyphMan::activateDictionary(lString32(Utf8ToUnicode(lString8((lower + ".pattern").c_str()))));
+        std::string dict_id = lower + ".pattern";
+        // Persist the choice in PROP_HYPHENATION_DICT: propsApply()
+        // re-activates that property on EVERY call (lvdocview.cpp), so
+        // it must name the dictionary we want, not the en-US default,
+        // or a later unrelated propsApply would clobber the language.
+        props->setString(PROP_HYPHENATION_DICT, dict_id.c_str());
+        HyphMan::activateDictionary(lString32(Utf8ToUnicode(lString8(dict_id.c_str()))));
+    } else if (hyph_language) {
+        // Explicit "" (the Rust `None` sentinel): DISABLE hyphenation.
+        // Setting only PROP_TEXTLANG_HYPHENATION_ENABLED=false is not
+        // enough (final-review I2): propsApply() applies that flag and
+        // then re-activates PROP_HYPHENATION_DICT (default
+        // "hyph-en-us.pattern"), whose activation calls
+        // TextLangMan::setHyphenationEnabled(id != HYPH_DICT_ID_NONE)
+        // and would undo the disable. Naming the "@none" dictionary
+        // (HYPH_DICT_ID_NONE = HDT_NONE, "disable hyphenation" in
+        // crhyphman.h) makes that re-activation disable instead, and
+        // the persisted prop keeps later propsApply() calls disabled.
+        props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, false);
+        props->setString(PROP_HYPHENATION_DICT, PROP_HYPHENATION_DICT_VALUE_NONE);
+        HyphMan::activateDictionary(lString32(HYPH_DICT_ID_NONE));
     }
+    // hyph_language == NULL: leave hyphenation settings unchanged.
     applyProps(b->view, props);
     b->last_page.clear();
 }

@@ -5,15 +5,28 @@
 //! bar. Settings changes are debounced (300 ms) into a worker rerun.
 //!
 //! Worker event contract this relies on (see `worker.rs`):
-//! - `Opened` is re-emitted on every rerun as an idempotent
-//!   metadata/TOC refresh: update metadata/TOC and clamp the current
-//!   page, never reset navigation to page 1.
+//! - `Opened` is re-emitted on every rerun, but its metadata/TOC are
+//!   only *staged* here (`pending_metadata`/`pending_toc`) and are
+//!   committed together with the pages when the run finishes
+//!   successfully: a cancelled/failed/superseded rerun leaves the
+//!   previously displayed metadata/TOC (which describe the displayed
+//!   pages) untouched, instead of mixing new pagination with old
+//!   pages. The current page is still clamped, never reset to page 1.
 //! - A rerun's pages are staged in `pending_pages` and only replace the
 //!   displayed (complete) page set when the run finishes successfully,
 //!   mirroring the worker's exportable snapshot: a cancelled or failed
 //!   rerun keeps the previous complete book on screen and exportable.
 //!   (On the very first open there is no complete set yet, so the
 //!   staged pages are previewed progressively as they stream in.)
+//! - Run supersession (final review I1, part a): every `Open`/`Apply`
+//!   sent from here that carries a run increments `in_flight_runs`;
+//!   every terminal `Done` decrements it (the worker ends even a
+//!   coalesced-away `Apply` with a bare `Done`). While any run is in
+//!   flight, both starting another `Open` and `Export` are refused,
+//!   so the bytes the worker would export from its FIFO queue are
+//!   always the snapshot currently previewed and named — never a
+//!   newer queued run's pages under the previous run's filename.
+//!   `converting` is just the mirror of `in_flight_runs > 0`.
 //! - `Export` is terminal via `Exported`/`Error` with no following
 //!   `Done`; `Done` only ends Open/Apply runs.
 
@@ -51,6 +64,11 @@ pub struct App {
     current_page: usize,
     toc: Vec<TocChapter>,
     metadata: Option<BookMetadata>,
+    /// Metadata/TOC staged by the in-flight run's `Opened`, committed
+    /// together with its pages on a successful `Done` (final review
+    /// M4); discarded on cancel/error/supersession.
+    pending_metadata: Option<BookMetadata>,
+    pending_toc: Vec<TocChapter>,
     file_name: Option<String>,
     settings: ConvertSettings,
     /// Title/author text-edit buffers. Empty means "use the book's",
@@ -76,8 +94,21 @@ pub struct App {
     pages_version: usize,
     /// `(done, total)` while a conversion run is streaming pages.
     progress: Option<(usize, usize)>,
-    /// An Open/Apply run is in flight (its terminal event is `Done`).
+    /// Number of Open/Apply runs sent that have not yet ended with
+    /// `Done` (final review I1a). Incremented at the send sites in
+    /// this file, decremented in `handle_done`; `Open` and `Export`
+    /// are refused while this is non-zero so a queued newer run can
+    /// never be exported under the previewed snapshot's name.
+    in_flight_runs: usize,
+    /// Mirror of `in_flight_runs > 0` (an Open/Apply run is in flight;
+    /// its terminal event is `Done`), kept in sync by
+    /// `note_run_started`/`note_run_done`.
     converting: bool,
+    /// `(page, pages_version)` whose preview decode already failed;
+    /// retried only when the key changes (final review M7).
+    failed_texture: Option<(usize, usize)>,
+    /// Bottom-bar numeric page-jump text buffer (cleared on jump).
+    page_input: String,
     /// An export is in flight (terminal event: `Exported`/`Error`).
     exporting: bool,
     /// The worker has opened a book (it will answer `Apply` with a run).
@@ -118,6 +149,9 @@ impl App {
         }
         let window_size = [persisted.window_width, persisted.window_height];
         let worker = WorkerHandle::spawn();
+        // Seed-only Apply (no book open: the worker stores it and
+        // emits no events, hence no `Done`), so it is deliberately
+        // NOT counted in `in_flight_runs`.
         worker.send(Command::Apply(settings.clone()));
         App {
             worker,
@@ -128,6 +162,8 @@ impl App {
             current_page: 0,
             toc: Vec::new(),
             metadata: None,
+            pending_metadata: None,
+            pending_toc: Vec::new(),
             file_name: None,
             settings,
             title_buffer: String::new(),
@@ -140,7 +176,10 @@ impl App {
             texture_version: 0,
             pages_version: 0,
             progress: None,
+            in_flight_runs: 0,
             converting: false,
+            failed_texture: None,
+            page_input: String::new(),
             exporting: false,
             book_open: false,
             run_error: false,
@@ -188,6 +227,41 @@ impl App {
         self.pending_page_count > 0
             && self.pending_pages.len() == self.pending_page_count
             && self.pending_pages.iter().all(|p| !p.is_empty())
+    }
+
+    /// Record that an Open/Apply run carrying events was just sent
+    /// (final review I1a). Paired with exactly one `note_run_done`
+    /// per run: the worker ends every run — including one superseded
+    /// or coalesced away — with `Done`.
+    fn note_run_started(&mut self) {
+        self.in_flight_runs = self.in_flight_runs.saturating_add(1);
+        self.converting = true;
+    }
+
+    fn note_run_done(&mut self) {
+        self.in_flight_runs = self.in_flight_runs.saturating_sub(1);
+        self.converting = self.in_flight_runs > 0;
+    }
+
+    /// Whether a new `Open` may be sent: only with no run in flight,
+    /// so an Open can never queue behind (and be superseded-or-not
+    /// underneath) a still-running conversion the user is viewing.
+    fn can_open(&self) -> bool {
+        self.in_flight_runs == 0
+    }
+
+    /// Whether `Export` may be sent: only with a completed snapshot
+    /// whose quality can label the file, no other export running,
+    /// and — crucially — no conversion run in flight (final review
+    /// I1a). The worker executes commands FIFO, so an `Export` sent
+    /// while a newer run is queued/in progress would export THAT
+    /// run's pages (once it finishes) under this snapshot's filename
+    /// and format tag; refusing here makes that window impossible.
+    fn can_export(&self) -> bool {
+        !self.pages.is_empty()
+            && self.completed_quality.is_some()
+            && !self.exporting
+            && self.in_flight_runs == 0
     }
 
     fn mark_dirty(&mut self) {
@@ -268,35 +342,37 @@ impl App {
         settings.title_override = nonempty(self.title_buffer.clone());
         settings.author_override = nonempty(self.author_buffer.clone());
         settings.typography.hyph_language = if self.hyphenation {
-            Some(self.book_language())
+            self.book_language()
         } else {
             None
         };
         settings
     }
 
-    fn book_language(&self) -> String {
+    fn book_language(&self) -> Option<String> {
         let lang = self
             .metadata
             .as_ref()
-            .map(|m| m.language.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        match lang.as_str() {
-            "en" | "de" | "fr" | "es" => lang,
-            _ => "en".to_string(),
-        }
+            .map(|m| m.language.as_str())
+            .unwrap_or("");
+        hyph_language_for(lang)
     }
 
     fn handle_events(&mut self) {
         for event in self.worker.drain() {
             match event {
                 Event::Opened { metadata, toc } => {
-                    // Idempotent refresh on every rerun: update and
-                    // clamp only — navigation stays where the user is.
-                    self.metadata = Some(metadata);
-                    self.toc = toc;
+                    // Stage, do not commit (final review M4): the
+                    // displayed metadata/TOC keep describing the
+                    // displayed pages until this run's `Done` commits
+                    // them together with its pages. A cancelled,
+                    // failed, or superseded rerun discards them in
+                    // `handle_done`, so Contents can never show the
+                    // new pagination over the old page set.
+                    self.pending_metadata = Some(metadata);
+                    self.pending_toc = toc;
                     self.book_open = true;
-                    self.converting = true;
+                    self.converting = self.in_flight_runs > 0;
                     self.error = None;
                     self.clamp_current_page();
                 }
@@ -345,44 +421,71 @@ impl App {
                     }
                     self.error = Some(message);
                 }
-                Event::Done => {
-                    // Terminal event of an Open/Apply run only.
-                    let was_pending = self.pending_page_count > 0;
-                    self.converting = false;
-                    self.progress = None;
-                    if !self.run_error && self.pending_complete() {
-                        self.pages = std::mem::take(&mut self.pending_pages);
-                        self.pending_page_count = 0;
-                        // The committed pages' format snapshot: export
-                        // labels itself from this, not the panel.
-                        self.completed_quality =
-                            self.pages.first().and_then(|p| quality_of_first_page(p));
-                        self.pages_version += 1;
-                    } else {
-                        // Cancelled or failed rerun: discard the staged
-                        // pages, keep the previous complete set.
-                        self.pending_pages.clear();
-                        self.pending_page_count = 0;
-                        if was_pending && !self.run_error {
-                            self.status = Some(if self.pages.is_empty() {
-                                "Conversion cancelled".to_string()
-                            } else {
-                                "Conversion cancelled — previous pages kept".to_string()
-                            });
-                        }
-                    }
-                    self.run_error = false;
-                    self.clamp_current_page();
-                }
+                Event::Done => self.handle_done(),
             }
         }
     }
 
+    /// Terminal `Done` of an Open/Apply run (also the bare `Done` of
+    /// a coalesced-away Apply): release one in-flight run, then
+    /// commit the staged pages + metadata/TOC together on success,
+    /// or discard everything staged and keep the previous complete
+    /// book (pages, metadata, TOC, and its quality snapshot) on
+    /// cancel/error/supersession.
+    fn handle_done(&mut self) {
+        let was_pending = self.pending_page_count > 0;
+        self.note_run_done();
+        self.progress = None;
+        if !self.run_error && self.pending_complete() {
+            self.pages = std::mem::take(&mut self.pending_pages);
+            self.pending_page_count = 0;
+            // Commit the run's metadata/TOC with its pages (M4): the
+            // three always describe the same conversion.
+            self.metadata = self.pending_metadata.take();
+            self.toc = std::mem::take(&mut self.pending_toc);
+            // The committed pages' format snapshot: export labels
+            // itself from this, not the panel.
+            self.completed_quality = self.pages.first().and_then(|p| quality_of_first_page(p));
+            self.pages_version += 1;
+        } else {
+            // Cancelled/failed/superseded rerun (or a coalesced-away
+            // Apply's bare Done, which staged nothing): discard the
+            // staged pages and metadata/TOC, keep the previous
+            // complete set on screen and exportable.
+            self.pending_pages.clear();
+            self.pending_page_count = 0;
+            self.pending_metadata = None;
+            self.pending_toc.clear();
+            // No "cancelled" status when a newer run is already in
+            // flight (supersession): it will replace this run, so
+            // reporting a cancel would be misleading.
+            if was_pending && !self.run_error && self.in_flight_runs == 0 {
+                self.status = Some(if self.pages.is_empty() {
+                    "Conversion cancelled".to_string()
+                } else {
+                    "Conversion cancelled — previous pages kept".to_string()
+                });
+            }
+        }
+        self.run_error = false;
+        self.clamp_current_page();
+    }
+
     fn open_book_dialog(&mut self) {
+        if !self.can_open() {
+            return;
+        }
         let picked = rfd::FileDialog::new()
             .add_filter("EPUB book", &["epub"])
             .pick_file();
         let Some(path) = picked else { return };
+        self.start_open_run(path);
+    }
+
+    /// Begin an `Open` run for `path` (the send site counted by
+    /// final review I1a): resets to a fresh book and records one
+    /// in-flight run, paired with its terminal `Done`.
+    fn start_open_run(&mut self, path: std::path::PathBuf) {
         self.file_name = Some(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -395,6 +498,8 @@ impl App {
         self.page_count = 0;
         self.toc.clear();
         self.metadata = None;
+        self.pending_toc.clear();
+        self.pending_metadata = None;
         self.title_buffer.clear();
         self.author_buffer.clear();
         self.current_page = 0;
@@ -406,13 +511,15 @@ impl App {
         self.completed_quality = None;
         self.preview_texture = None;
         self.texture_page = None;
+        self.failed_texture = None;
         self.pages_version += 1;
-        self.converting = true;
+        self.note_run_started();
         self.worker.send(Command::Open(path));
     }
 
     fn export_dialog(&mut self) {
-        if self.pages.is_empty() || self.exporting {
+        // Refused while any run is in flight (I1a): see `can_export`.
+        if !self.can_export() {
             return;
         }
         // Extension from the COMPLETED snapshot's quality (plus the
@@ -468,8 +575,11 @@ impl App {
         self.dirty_since = None;
         let settings = self.build_settings();
         self.error = None;
+        // Count the run only when the worker will actually run one
+        // (a book is open or a run is already in flight); a seed-only
+        // Apply with no book open emits no `Done` to pair with.
         if self.book_open || self.converting {
-            self.converting = true;
+            self.note_run_started();
         }
         self.worker.send(Command::Apply(settings));
     }
@@ -496,8 +606,17 @@ impl App {
         {
             return;
         }
+        // Final review M7: a decode failure for this exact
+        // (page, version) is not retried every frame — the guard
+        // above requires a texture, which a failure leaves as None,
+        // so without this the decode + error-banner rewrite repeats
+        // on every repaint until the pages change.
+        if self.failed_texture == Some((self.current_page, self.pages_version)) {
+            return;
+        }
         match page_bytes_to_color_image(bytes) {
             Ok(image) => {
+                self.failed_texture = None;
                 // Reuse the existing handle when the page size is
                 // unchanged (the common case when flipping pages);
                 // a device switch changes the size, so allocate then.
@@ -520,6 +639,7 @@ impl App {
             Err(e) => {
                 self.error = Some(format!("preview decode failed: {e}"));
                 self.preview_texture = None;
+                self.failed_texture = Some((self.current_page, self.pages_version));
             }
         }
         self.texture_page = Some(self.current_page);
@@ -556,7 +676,13 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Open EPUB…").clicked() {
+                // Disabled while a run is in flight (I1a): opening
+                // another book mid-run would queue it behind (and
+                // supersede) the run whose snapshot is on screen.
+                if ui
+                    .add_enabled(self.can_open(), egui::Button::new("Open EPUB…"))
+                    .clicked()
+                {
                     self.open_book_dialog();
                 }
                 let name = self
@@ -609,13 +735,10 @@ impl App {
                 ui.separator();
 
                 // Exportable only with a completed snapshot whose
-                // quality can label the file correctly.
-                let can_export = !self.pages.is_empty()
-                    && self.completed_quality.is_some()
-                    && !self.exporting
-                    && !self.converting;
+                // quality can label the file, and only with no run
+                // in flight (see `can_export`).
                 if ui
-                    .add_enabled(can_export, egui::Button::new("Export…"))
+                    .add_enabled(self.can_export(), egui::Button::new("Export…"))
                     .clicked()
                 {
                     self.export_dialog();
@@ -729,9 +852,15 @@ impl App {
 
                     ui.separator();
 
-                    // Dithering + strength 0..100 %.
+                    // Dithering + strength 0..100 %. Honest label
+                    // (final review M3): image rects are not reported
+                    // by the FFI yet, so the worker's fallback dithers
+                    // the WHOLE page, text included — not just images.
                     if ui
-                        .checkbox(&mut self.settings.dither, "Dithering")
+                        .checkbox(
+                            &mut self.settings.dither,
+                            "Dither images (whole page until rects land)",
+                        )
                         .changed()
                     {
                         self.mark_dirty();
@@ -851,6 +980,26 @@ impl App {
                     ui.label(format!("Page {} / {}", self.current_page + 1, count));
                 } else {
                     ui.label("Page — / —");
+                }
+
+                // Numeric page jump (final review M5): type a
+                // 1-based page number, press Enter or Go. While the
+                // field has keyboard focus `handle_keyboard` is
+                // suppressed via `ctx.wants_keyboard_input()`, so
+                // typing/arrow keys here never fight navigation.
+                let jump_response = ui.add_enabled(
+                    has_pages,
+                    egui::TextEdit::singleline(&mut self.page_input)
+                        .hint_text("Page")
+                        .desired_width(52.0),
+                );
+                let enter_pressed = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                let go_clicked = ui.add_enabled(has_pages, egui::Button::new("Go")).clicked();
+                if (jump_response.lost_focus() && enter_pressed) || go_clicked {
+                    if let Some(page) = parse_page_jump(&self.page_input, count) {
+                        self.goto_page(page);
+                    }
+                    self.page_input.clear();
                 }
 
                 if ui
@@ -1034,6 +1183,37 @@ fn export_default_path(
     completed_quality.map(|quality| crate::export::export_path_for(title, quality, compressed))
 }
 
+/// Hyphenation language for a book metadata language tag (final
+/// review M6): match on the *primary subtag* (before `-`/`_`,
+/// case-insensitive), so regional tags like `de-DE`/`en_US` resolve
+/// like their base languages. An unsupported primary subtag yields
+/// `None` — hyphenation off — rather than silently hyphenating with
+/// the wrong language's patterns.
+fn hyph_language_for(book_language: &str) -> Option<String> {
+    let primary = book_language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    match primary.as_str() {
+        "en" | "de" | "fr" | "es" => Some(primary),
+        _ => None,
+    }
+}
+
+/// Parse a 1-based numeric page jump (final review M5): returns the
+/// 0-based page index clamped to `page_count`, or `None` for
+/// unparsable/zero input or when there are no pages.
+fn parse_page_jump(text: &str, page_count: usize) -> Option<usize> {
+    let n: usize = text.trim().parse().ok()?;
+    if n == 0 || page_count == 0 {
+        return None;
+    }
+    Some((n - 1).min(page_count - 1))
+}
+
 /// Empty/whitespace-only text becomes `None` (fall back to book data).
 fn nonempty(text: String) -> Option<String> {
     if text.trim().is_empty() {
@@ -1119,5 +1299,160 @@ mod tests {
         );
         assert_eq!(quality_of_first_page(b""), None);
         assert_eq!(quality_of_first_page(b"????"), None);
+    }
+
+    #[test]
+    fn export_and_open_refused_while_run_in_flight() {
+        // Regression (final review I1a): with book1's completed set on
+        // screen, sending a new run (Open/Apply) must refuse Export
+        // until that run's Done — otherwise the worker FIFO would
+        // execute the newer run first and export ITS pages under
+        // book1's previewed name/format.
+        let mut app = App::new();
+        app.pages = vec![b"XTG\0book1".to_vec()];
+        app.completed_quality = Some(Quality::OneBit);
+        assert!(app.can_export());
+        assert!(app.can_open());
+
+        // A rerun is sent (the Apply send-site bookkeeping).
+        app.note_run_started();
+        assert!(!app.can_export(), "export must be refused mid-run");
+        assert!(!app.can_open(), "open must be refused mid-run");
+        app.export_dialog();
+        assert!(!app.exporting, "refused export must not start");
+
+        app.note_run_done();
+        assert!(app.can_export(), "export re-enabled after Done");
+        assert!(app.can_open());
+
+        // End-to-end pairing: the real Open send site counts one run
+        // and the worker's Done releases exactly that count.
+        app.start_open_run(PathBuf::from("tests/fixtures/mini.epub"));
+        assert_eq!(app.in_flight_runs, 1);
+        assert!(!app.can_export());
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "Done must release the run");
+        assert!(!app.pages.is_empty());
+        assert!(app.can_export());
+    }
+
+    #[test]
+    fn staged_toc_and_metadata_commit_only_on_successful_done() {
+        // Regression (final review M4): Opened's metadata/TOC are
+        // staged and committed with the pages on successful Done;
+        // a cancelled/failed rerun keeps the previous metadata/TOC.
+        let meta = |title: &str| BookMetadata {
+            title: title.to_string(),
+            author: "A".to_string(),
+            language: "en".to_string(),
+        };
+        let chapter = |title: &str| TocChapter {
+            title: title.to_string(),
+            start_page: 1,
+        };
+        let mut app = App::new();
+        app.metadata = Some(meta("Old"));
+        app.toc = vec![chapter("Old contents")];
+        app.pages = vec![b"XTG\0old".to_vec()];
+        app.completed_quality = Some(Quality::OneBit);
+
+        // Successful rerun: staged set commits together.
+        app.pending_metadata = Some(meta("New"));
+        app.pending_toc = vec![chapter("New contents")];
+        app.pending_pages = vec![b"XTG\0new".to_vec()];
+        app.pending_page_count = 1;
+        app.note_run_started();
+        app.handle_done();
+        assert_eq!(app.metadata.as_ref().unwrap().title, "New");
+        assert_eq!(app.toc[0].title, "New contents");
+        assert_eq!(app.pages, vec![b"XTG\0new".to_vec()]);
+        assert!(app.pending_metadata.is_none() && app.pending_toc.is_empty());
+
+        // Cancelled rerun (incomplete staged pages): previous
+        // metadata/TOC/pages all remain displayed.
+        app.pending_metadata = Some(meta("Newer"));
+        app.pending_toc = vec![chapter("Newer contents")];
+        app.pending_pages = vec![Vec::new()];
+        app.pending_page_count = 1;
+        app.note_run_started();
+        app.handle_done();
+        assert_eq!(app.metadata.as_ref().unwrap().title, "New");
+        assert_eq!(app.toc[0].title, "New contents");
+        assert_eq!(app.pages, vec![b"XTG\0new".to_vec()]);
+        assert!(app.pending_metadata.is_none() && app.pending_toc.is_empty());
+    }
+
+    #[test]
+    fn hyphenation_language_matches_primary_subtag() {
+        // Final review M6: regional tags resolve by primary subtag;
+        // unsupported primaries mean no hyphenation (None), not en.
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(hyph_language_for("en"), some("en"));
+        assert_eq!(hyph_language_for("en-US"), some("en"));
+        assert_eq!(hyph_language_for("en_US"), some("en"));
+        assert_eq!(hyph_language_for("de-DE"), some("de"));
+        assert_eq!(hyph_language_for("DE_ch"), some("de"));
+        assert_eq!(hyph_language_for(" fr "), some("fr"));
+        assert_eq!(hyph_language_for("es-ES"), some("es"));
+        assert_eq!(hyph_language_for("ja"), None);
+        assert_eq!(hyph_language_for("ja-JP"), None);
+        assert_eq!(hyph_language_for(""), None);
+        assert_eq!(hyph_language_for("  "), None);
+    }
+
+    #[test]
+    fn page_jump_parsing_clamps_and_rejects() {
+        // Final review M5: 1-based input → 0-based index, clamped.
+        assert_eq!(parse_page_jump("1", 10), Some(0));
+        assert_eq!(parse_page_jump("10", 10), Some(9));
+        assert_eq!(parse_page_jump("999", 10), Some(9));
+        assert_eq!(parse_page_jump(" 3 ", 10), Some(2));
+        assert_eq!(parse_page_jump("0", 10), None);
+        assert_eq!(parse_page_jump("abc", 10), None);
+        assert_eq!(parse_page_jump("", 10), None);
+        assert_eq!(parse_page_jump("3", 0), None);
+    }
+
+    #[test]
+    fn failed_preview_decode_is_not_retried_until_version_changes() {
+        // Regression (final review M7): a decode failure records
+        // (page, version) and is not retried every frame; a pages
+        // version bump re-enables decoding.
+        let mut app = App::new();
+        app.pages = vec![b"not an xtg page".to_vec()];
+        app.current_page = 0;
+        app.pages_version = 7;
+        let ctx = egui::Context::default();
+
+        app.ensure_preview_texture(&ctx);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("preview decode failed")),
+            "first failure must show the banner: {:?}",
+            app.error
+        );
+        assert!(app.preview_texture.is_none());
+        assert_eq!(app.failed_texture, Some((0, 7)));
+
+        // Even with (hypothetically) valid bytes now in the slot, the
+        // same (page, version) must not be retried.
+        app.error = None;
+        app.pages[0] = xtc_core::encode::encode_xtg(2, 2, &[0, 255, 255, 0]);
+        app.ensure_preview_texture(&ctx);
+        assert!(
+            app.preview_texture.is_none(),
+            "failed (page, version) must not retry"
+        );
+        assert!(app.error.is_none());
+
+        // A new pages version (a run committed) retries and succeeds.
+        app.pages_version += 1;
+        app.ensure_preview_texture(&ctx);
+        assert!(app.preview_texture.is_some());
     }
 }
