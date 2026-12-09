@@ -3,3 +3,4 @@
 *.xtc
 *.xtch
 *.xtcz
+/dist/
