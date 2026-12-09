@@ -1,3 +1,8 @@
+// Release builds are GUI-subsystem binaries: without this, double-clicking
+// the exe also opens a console window behind the app window. Debug builds
+// keep the console so `cargo run` failures stay visible in the terminal.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod assets;
 mod engine;
