@@ -94,11 +94,13 @@ pub struct Typography {
 
 impl Default for Typography {
     fn default() -> Self {
+        // font_size/margin tuned toward rho.sh's effective WASM scale
+        // (nominal 22 renders larger there; see parity tune report).
         Typography {
             font_face: "Literata".to_string(),
-            font_size: 18,
+            font_size: 25,
             line_spacing_pct: 120,
-            margin: 12,
+            margin: 20,
             alignment: 3,
             font_weight: 400,
             word_spacing_pct: 100,
