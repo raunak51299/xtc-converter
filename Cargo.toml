@@ -11,3 +11,8 @@ resolver = "2"
 [dependencies]
 xtc-core = { path = "xtc-core" }
 crengine-sys = { path = "crengine-sys" }
+anyhow = "1"
+directories = "5"
+
+[dev-dependencies]
+tempfile = "3"
