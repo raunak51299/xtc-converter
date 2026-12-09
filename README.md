@@ -1,10 +1,10 @@
-# epub-to-xtc
+# xtc-converter
 
 Local desktop converter: **EPUB → XTC / XTCH / XTCZ** for Xteink e-readers (X4, X3), with a preview that shows the exact exported pages. Native Rust + egui, no browser involved.
 
 ## Run
 
-- Ready-to-run portable build: `dist\epub-to-xtc-win64\epub-to-xtc.exe` (DLLs bundled alongside — just double-click).
+- Ready-to-run portable build: `dist\xtc-converter-win64\xtc-converter.exe` (DLLs bundled alongside — just double-click).
 - Or from source: `cargo run --release` (needs MSYS2 `C:\msys64\mingw64\bin` on `PATH`, see Build).
 
 ## Features
@@ -23,7 +23,7 @@ Prerequisites (Windows): [rustup](https://rustup.rs) with the GNU toolchain (`st
 ```powershell
 git clone --recursive <this-repo>   # crengine-ng submodule: third_party/crengine-ng
 powershell -ExecutionPolicy Bypass -File scripts\build-crengine.ps1   # builds build\crengine-install
-cargo build --release              # → target\release\epub-to-xtc.exe
+cargo build --release              # → target\release\xtc-converter.exe
 ```
 
 The static crengine archive still links MSYS2 shared DLLs at runtime — copy them next to the exe to redistribute (see `dist\` for the set). If CMake's cache misbehaves under `Desktop\`, junction `build\crengine` to a short path such as `%LOCALAPPDATA%\Temp\opencode\crengine-build` and rebuild.

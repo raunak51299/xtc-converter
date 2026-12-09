@@ -1,7 +1,8 @@
 //! Persisted user settings (JSON).
 //!
 //! Stored at `settings.json` in the config dir reported by
-//! `directories::ProjectDirs::from("", "", "epub-to-xtc")`. Loading is
+//! `directories::ProjectDirs::from("", "", "xtc-converter")` (the
+//! pre-rename "epub-to-xtc" file is migrated on first load). Loading is
 //! tolerant: any error (missing file, unreadable, malformed JSON) falls
 //! back to [`Settings::default`], and unknown fields are ignored so a
 //! newer file still loads in this build. Saving is best-effort: a
@@ -175,13 +176,37 @@ pub fn register_custom_font(src: &Path, font_dir: &Path) -> std::io::Result<Cust
 impl Settings {
     /// Path of the JSON settings file in the config dir.
     pub fn config_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "epub-to-xtc")
+        directories::ProjectDirs::from("", "", "xtc-converter")
             .map(|dirs| dirs.config_dir().join("settings.json"))
+    }
+
+    /// One-time migration from the pre-rename project name: if the new
+    /// settings file doesn't exist yet but the legacy one does, copy it
+    /// over (best-effort) so existing preferences survive the rename.
+    fn migrate_legacy_settings() {
+        let Some(new_path) = Self::config_path() else {
+            return;
+        };
+        if new_path.exists() {
+            return;
+        }
+        let Some(old_path) = directories::ProjectDirs::from("", "", "epub-to-xtc")
+            .map(|dirs| dirs.config_dir().join("settings.json"))
+        else {
+            return;
+        };
+        if old_path.exists() {
+            if let Some(parent) = new_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&old_path, &new_path);
+        }
     }
 
     /// Load the persisted settings, falling back to defaults on any
     /// error (no config dir, missing/unreadable file, invalid JSON).
     pub fn load() -> Settings {
+        Self::migrate_legacy_settings();
         match Self::config_path() {
             Some(path) => Self::load_from(&path),
             None => Settings::default(),

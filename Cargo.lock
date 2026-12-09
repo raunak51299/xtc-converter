@@ -1156,22 +1156,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc7e7a64c02cf7a5b51e745a9e45f60660a286f151c238b9d397b3e923f5082f"
 
 [[package]]
-name = "epub-to-xtc"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crengine-sys",
- "directories",
- "eframe",
- "rfd",
- "serde",
- "serde_json",
- "tempfile 3.27.0",
- "ttf-parser 0.15.2",
- "xtc-core",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4409,6 +4393,22 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xtc-converter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crengine-sys",
+ "directories",
+ "eframe",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tempfile 3.27.0",
+ "ttf-parser 0.15.2",
+ "xtc-core",
+]
 
 [[package]]
 name = "xtc-core"

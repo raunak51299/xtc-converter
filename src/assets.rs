@@ -138,10 +138,33 @@ impl Assets {
     /// (`directories::ProjectDirs` cache dir), reusing files that are
     /// already present with the expected length.
     pub fn prepare() -> Result<Assets> {
-        let base = match ProjectDirs::from("com", "epub-to-xtc", "epub-to-xtc") {
+        let base = match ProjectDirs::from("com", "xtc-converter", "xtc-converter") {
             Some(dirs) => dirs.cache_dir().to_path_buf(),
-            None => std::env::temp_dir().join("epub-to-xtc-cache"),
+            None => std::env::temp_dir().join("xtc-converter-cache"),
         };
+        // One-time migration from the pre-rename cache: copy the legacy
+        // fonts/hyph dirs (includes user-uploaded custom fonts) when the
+        // new cache is empty. Best-effort; extraction below fills any gaps.
+        if !base.join("fonts").join("Literata-Regular.ttf").exists() {
+            if let Some(legacy) =
+                ProjectDirs::from("com", "epub-to-xtc", "epub-to-xtc").map(|d| d.cache_dir().to_path_buf())
+            {
+                for sub in ["fonts", "hyph"] {
+                    let src = legacy.join(sub);
+                    if src.is_dir() {
+                        let dst = base.join(sub);
+                        if let Ok(entries) = std::fs::read_dir(&src) {
+                            let _ = std::fs::create_dir_all(&dst);
+                            for entry in entries.flatten() {
+                                if entry.path().is_file() {
+                                    let _ = std::fs::copy(entry.path(), dst.join(entry.file_name()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Self::prepare_into(&base)
     }
 
