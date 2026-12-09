@@ -1,0 +1,410 @@
+// C ABI wrapper over crengine-ng's LVDocView (see wrapper.h).
+//
+// Patterns follow crengine-ng's own XTC exporter (crengine/src/xtcexport.cpp):
+// Resize() + checkRender() to paginate, getPageList() + drawPageTo() into an
+// LVGrayDrawBuf to rasterize a page, getToc()/updatePageNumbers() for the TOC.
+//
+// crengine keeps process-global state (font manager, hyphenation manager,
+// gRenderDPI), so every entry point is serialized on one mutex: books are
+// never used concurrently by this wrapper.
+
+#include "wrapper.h"
+
+#include <lvdocview.h>
+#include <lvdocviewprops.h>
+#include <lvfntman.h>
+#include <crhyphman.h>
+#include <crprops.h>
+#include <lvgraydrawbuf.h>
+#include <lvtocitem.h>
+#include <lvpagesplitter.h>
+#include <lvstring.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::mutex g_mutex;
+bool g_engine_inited = false;
+std::set<std::string> g_registered_font_dirs;
+std::string g_hyph_dir_inited; // hyph dir last passed to HyphMan::initDictionaries
+bool g_hyph_inited = false;
+
+struct XtcBookImpl {
+    LVDocView* view = nullptr;
+    int width = 480;
+    int height = 800;
+    int dpi = 0;
+    std::vector<unsigned char> last_page; // cached 8-bit grayscale render
+};
+
+// Register .ttf/.ttc/.otf files found directly inside `dir` (non-recursive).
+void registerFontsInDir(const std::string& dir) {
+    if (dir.empty() || !fontMan) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::path p(dir);
+    if (!std::filesystem::is_directory(p, ec)) {
+        return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") {
+            fontMan->RegisterFont(lString8(entry.path().string().c_str()));
+        }
+    }
+}
+
+// One-time process-global engine init (fonts + hyphenation dictionaries).
+// Must be called with g_mutex held.
+void ensureEngineInit(const char* font_dir, const char* hyph_dir) {
+    if (!g_engine_inited) {
+        // System fonts via fontconfig (USE_FONTCONFIG=1 in this build).
+        InitFontManager(lString8(""), true);
+        g_engine_inited = true;
+    }
+    if (font_dir && font_dir[0]) {
+        if (g_registered_font_dirs.insert(font_dir).second) {
+            registerFontsInDir(font_dir);
+        }
+    }
+    if (fontMan && fontMan->GetFontCount() == 0) {
+        // Fallback: Windows system fonts (e.g. fontconfig found none).
+        registerFontsInDir("C:/Windows/Fonts");
+    }
+    std::string hd = hyph_dir ? hyph_dir : "";
+    if (!g_hyph_inited || hd != g_hyph_dir_inited) {
+        HyphMan::initDictionaries(lString32(Utf8ToUnicode(lString8(hd.c_str()))));
+        g_hyph_dir_inited = hd;
+        g_hyph_inited = true;
+    }
+}
+
+XtcBookImpl* impl(XtcBook* book) {
+    return reinterpret_cast<XtcBookImpl*>(book);
+}
+
+// Render until the page count stabilizes; returns page count (0 on failure).
+// checkRender() synchronously re-renders iff size/props changed, so in the
+// common case this is one no-op check; the loop only re-requests a render
+// when the page count actually moved.
+int ensurePaginated(XtcBookImpl* b) {
+    if (!b || !b->view || !b->view->isDocumentOpened()) {
+        return 0;
+    }
+    int prev = b->view->getPageCount();
+    for (int i = 0; i < 4; i++) {
+        b->view->checkRender();
+        int n = b->view->getPageCount();
+        if (n == prev) {
+            return n;
+        }
+        prev = n;
+        b->view->requestRender();
+    }
+    b->view->checkRender();
+    return b->view->getPageCount();
+}
+
+void applyProps(LVDocView* view, CRPropRef props) {
+    if (view && !props.isNull()) {
+        view->propsApply(props);
+    }
+}
+
+void copyUtf8(const lString32& s, char* dst, int cap) {
+    if (!dst || cap <= 0) {
+        return;
+    }
+    lString8 u8 = UnicodeToUtf8(s);
+    size_t n = std::strlen(u8.c_str());
+    if (n > (size_t)cap - 1) {
+        n = (size_t)cap - 1;
+    }
+    std::memcpy(dst, u8.c_str(), n);
+    dst[n] = '\0';
+}
+
+void collectToc(LVTocItem* item, bool show_cover, std::vector<std::pair<std::string, int>>& out) {
+    if (!item) {
+        return;
+    }
+    if (item->getLevel() > 0) {
+        std::string name = UnicodeToUtf8(item->getName()).c_str();
+        int page = item->getPage() + (show_cover ? 1 : 0);
+        out.emplace_back(name, page);
+    }
+    for (int i = 0; i < item->getChildCount(); i++) {
+        collectToc(item->getChild(i), show_cover, out);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* hyph_dir) {
+    if (!epub_path || !epub_path[0]) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ensureEngineInit(font_dir, hyph_dir);
+
+    // 8 bpp gray backbuffer (GRAY_BACKBUFFER_BITS=8 in this build).
+    LVDocView* view = new LVDocView(8, false);
+    // Clean page bitmaps: no header/footer furniture drawn into renders.
+    view->setPageHeaderInfo(PGHDR_NONE);
+    if (!view->LoadDocument(epub_path)) {
+        delete view;
+        return nullptr;
+    }
+    // In this GRAY_BACKBUFFER build the view's default text/background
+    // colors are 2-bit gray levels (0/3), which convert to black in an
+    // 8bpp LVGrayDrawBuf. Set 24-bit colors (as GUI hosts do via props)
+    // so renders get white background / black text.
+    {
+        CRPropRef props = LVCreatePropsContainer();
+        props->setColor(PROP_BACKGROUND_COLOR, 0xFFFFFF);
+        props->setColor(PROP_FONT_COLOR, 0x000000);
+        props->setColor(PROP_STATUS_FONT_COLOR, 0x000000);
+        applyProps(view, props);
+    }
+    XtcBookImpl* b = new XtcBookImpl();
+    b->view = view;
+    b->width = view->GetWidth();
+    b->height = view->GetHeight();
+    return reinterpret_cast<XtcBook*>(b);
+}
+
+void xtc_book_close(XtcBook* book) {
+    if (!book) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (b->view) {
+        b->view->close();
+        delete b->view;
+    }
+    delete b;
+}
+
+void xtc_book_set_screen(XtcBook* book, int width, int height, int dpi) {
+    if (!book) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view) {
+        return;
+    }
+    if (width > 0 && height > 0) {
+        b->width = width;
+        b->height = height;
+        b->view->Resize(width, height);
+    }
+    if (dpi > 0) {
+        b->dpi = dpi;
+        CRPropRef props = LVCreatePropsContainer();
+        props->setInt(PROP_RENDER_DPI, dpi);
+        applyProps(b->view, props);
+    }
+    b->last_page.clear();
+}
+
+void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size,
+                             int line_spacing_pct, int margin_top, int margin_bottom,
+                             int margin_left, int margin_right, int alignment,
+                             const char* hyph_language) {
+    if (!book) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view) {
+        return;
+    }
+    CRPropRef props = LVCreatePropsContainer();
+    if (font_face && font_face[0]) {
+        props->setString(PROP_FONT_FACE, font_face);
+    }
+    if (font_size > 0) {
+        props->setInt(PROP_FONT_SIZE, font_size);
+    }
+    if (line_spacing_pct > 0) {
+        props->setInt(PROP_INTERLINE_SPACE, line_spacing_pct);
+    }
+    if (margin_top >= 0) {
+        props->setInt(PROP_PAGE_MARGIN_TOP, margin_top);
+    }
+    if (margin_bottom >= 0) {
+        props->setInt(PROP_PAGE_MARGIN_BOTTOM, margin_bottom);
+    }
+    if (margin_left >= 0) {
+        props->setInt(PROP_PAGE_MARGIN_LEFT, margin_left);
+    }
+    if (margin_right >= 0) {
+        props->setInt(PROP_PAGE_MARGIN_RIGHT, margin_right);
+    }
+    // No dedicated alignment property in crengine-ng; the default stylesheet
+    // exposes it as the `styles.def.align` style macro.
+    const char* align_css = nullptr;
+    switch (alignment) {
+        case 0: align_css = "text-align: left"; break;
+        case 1: align_css = "text-align: center"; break;
+        case 2: align_css = "text-align: right"; break;
+        case 3: align_css = "text-align: justify"; break;
+        default: break;
+    }
+    if (align_css) {
+        props->setString("styles.def.align", align_css);
+    }
+    if (hyph_language && hyph_language[0]) {
+        props->setString(PROP_TEXTLANG_MAIN_LANG, hyph_language);
+        // Best-effort: also activate a matching dictionary by id.
+        std::string lang(hyph_language);
+        std::string lower = lang;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        HyphMan::activateDictionary(lString32(Utf8ToUnicode(lString8((lower + ".pattern").c_str()))));
+    }
+    applyProps(b->view, props);
+    b->last_page.clear();
+}
+
+int xtc_book_paginate(XtcBook* book) {
+    if (!book) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int n = ensurePaginated(impl(book));
+    return n > 0 ? 0 : -1;
+}
+
+int xtc_book_page_count(XtcBook* book) {
+    if (!book) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return ensurePaginated(impl(book));
+}
+
+const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
+                                          int* out_width, int* out_height) {
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (!book) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view || page_index < 0) {
+        return nullptr;
+    }
+    int total = ensurePaginated(b);
+    if (page_index >= total) {
+        return nullptr;
+    }
+    LVRendPageList* pages = b->view->getPageList();
+    if (!pages || page_index >= pages->length()) {
+        return nullptr;
+    }
+    int w = b->width;
+    int h = b->height;
+    LVGrayDrawBuf drawbuf(w, h, 8);
+    drawbuf.Clear(b->view->getBackgroundColor());
+    b->view->SetPos((*pages)[page_index]->start, false);
+    b->view->drawPageTo(&drawbuf, *(*pages)[page_index], NULL, total, getBasePage(pages));
+
+    int dw = drawbuf.GetWidth();
+    int dh = drawbuf.GetHeight();
+    b->last_page.assign((size_t)dw * (size_t)dh, 0);
+    for (int y = 0; y < dh; y++) {
+        unsigned char* line = drawbuf.GetScanLine(y);
+        if (line) {
+            std::memcpy(&b->last_page[(size_t)y * (size_t)dw], line, (size_t)dw);
+        }
+    }
+    if (out_width) *out_width = dw;
+    if (out_height) *out_height = dh;
+    return b->last_page.data();
+}
+
+int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity) {
+    (void)book;
+    (void)page_index;
+    (void)out;
+    (void)capacity;
+    // crengine-ng @3068d97 exposes no public per-page image-rectangle
+    // accessor (checked lvdocview.h), so there is nothing to report yet.
+    return 0;
+}
+
+int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages, int capacity) {
+    if (!book || capacity <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view || !b->view->isDocumentOpened()) {
+        return 0;
+    }
+    ensurePaginated(b);
+    LVTocItem* toc = b->view->getToc();
+    if (!toc || toc->getChildCount() == 0) {
+        return 0;
+    }
+    b->view->updatePageNumbers(toc);
+    std::vector<std::pair<std::string, int>> entries;
+    collectToc(toc, b->view->getShowCover(), entries);
+    int n = (int)std::min(entries.size(), (size_t)capacity);
+    for (int i = 0; i < n; i++) {
+        if (titles && title_stride > 0) {
+            char* dst = titles + (size_t)i * (size_t)title_stride;
+            size_t len = entries[i].first.size();
+            if (len > (size_t)title_stride - 1) {
+                len = (size_t)title_stride - 1;
+            }
+            std::memcpy(dst, entries[i].first.c_str(), len);
+            dst[len] = '\0';
+        }
+        if (start_pages) {
+            start_pages[i] = entries[i].second;
+        }
+    }
+    return n;
+}
+
+void xtc_book_metadata(XtcBook* book, char* title, int title_cap,
+                       char* author, int author_cap, char* language, int lang_cap) {
+    // Always NUL-terminate provided buffers.
+    copyUtf8(lString32(), title, title_cap);
+    copyUtf8(lString32(), author, author_cap);
+    copyUtf8(lString32(), language, lang_cap);
+    if (!book) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view || !b->view->isDocumentOpened()) {
+        return;
+    }
+    copyUtf8(b->view->getTitle(), title, title_cap);
+    copyUtf8(b->view->getAuthors(), author, author_cap);
+    copyUtf8(b->view->getLanguage(), language, lang_cap);
+}
+
+} // extern "C"
