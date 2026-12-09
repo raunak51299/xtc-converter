@@ -1,0 +1,5 @@
+/target
+/build
+*.xtc
+*.xtch
+*.xtcz

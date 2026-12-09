@@ -1,0 +1,13 @@
+[package]
+name = "epub-to-xtc"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[workspace]
+members = ["xtc-core", "crengine-sys"]
+resolver = "2"
+
+[dependencies]
+xtc-core = { path = "xtc-core" }
+crengine-sys = { path = "crengine-sys" }
