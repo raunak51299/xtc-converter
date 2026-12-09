@@ -3,12 +3,28 @@ mod assets;
 mod engine;
 mod export;
 mod preview;
+mod settings;
 mod worker;
 
 fn main() -> eframe::Result<()> {
+    // Initial window size from the persisted settings (falling back
+    // to the defaults for missing/non-finite values); the app keeps
+    // the file updated as the window is resized.
+    let persisted = settings::Settings::load();
+    let defaults = settings::Settings::default();
+    let width = if persisted.window_width.is_finite() && persisted.window_width > 0.0 {
+        persisted.window_width
+    } else {
+        defaults.window_width
+    };
+    let height = if persisted.window_height.is_finite() && persisted.window_height > 0.0 {
+        persisted.window_height
+    } else {
+        defaults.window_height
+    };
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 760.0])
+            .with_inner_size([width, height])
             .with_min_inner_size([720.0, 520.0]),
         ..Default::default()
     };

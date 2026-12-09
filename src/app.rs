@@ -19,6 +19,7 @@
 
 use crate::engine::{BookMetadata, Device};
 use crate::preview::page_bytes_to_color_image;
+use crate::settings::Settings;
 use crate::worker::{Command, ConvertSettings, Event, Quality, TocChapter, WorkerHandle};
 use eframe::egui;
 use std::time::{Duration, Instant};
@@ -87,12 +88,39 @@ pub struct App {
     error: Option<String>,
     /// Debounce timestamp: when settings last changed (rerun pending).
     dirty_since: Option<Instant>,
+    /// Last loaded/saved persisted-settings snapshot; a debounced
+    /// save writes only when the current snapshot differs from it.
+    persisted: Settings,
+    /// Last seen window inner size (tracked for persistence).
+    window_size: [f32; 2],
+    /// Debounce timestamp for persisting settings (300 ms, like the
+    /// rerun debounce; also covers export-only/window changes that
+    /// never mark `dirty_since`).
+    persist_dirty_since: Option<Instant>,
+    /// Current export phase label ("Compressing"/"Writing") from the
+    /// worker's `ExportPhase` events.
+    export_phase: Option<&'static str>,
 }
 
 impl App {
     pub fn new() -> Self {
+        // Load persisted settings and apply them to the initial
+        // panel state. The worker keeps its own stored settings, so
+        // also seed it with an `Apply` (with no book open that only
+        // stores them): otherwise a later `Open` would convert with
+        // the worker defaults while the panel shows the loaded ones.
+        let persisted = Settings::load();
+        let mut settings = persisted.to_convert_settings();
+        if persisted.hyphenation {
+            // No book metadata yet to pick a language from; the
+            // panel-driven `Apply`s use the book's language.
+            settings.typography.hyph_language = Some("en".to_string());
+        }
+        let window_size = [persisted.window_width, persisted.window_height];
+        let worker = WorkerHandle::spawn();
+        worker.send(Command::Apply(settings.clone()));
         App {
-            worker: WorkerHandle::spawn(),
+            worker,
             pages: Vec::new(),
             pending_pages: Vec::new(),
             pending_page_count: 0,
@@ -101,12 +129,12 @@ impl App {
             toc: Vec::new(),
             metadata: None,
             file_name: None,
-            settings: ConvertSettings::default(),
+            settings,
             title_buffer: String::new(),
             author_buffer: String::new(),
             completed_quality: None,
-            hyphenation: false,
-            compress: false,
+            hyphenation: persisted.hyphenation,
+            compress: persisted.compress,
             preview_texture: None,
             texture_page: None,
             texture_version: 0,
@@ -119,6 +147,10 @@ impl App {
             status: None,
             error: None,
             dirty_since: None,
+            persisted,
+            window_size,
+            persist_dirty_since: None,
+            export_phase: None,
         }
     }
 
@@ -159,7 +191,74 @@ impl App {
     }
 
     fn mark_dirty(&mut self) {
-        self.dirty_since = Some(Instant::now());
+        let now = Instant::now();
+        self.dirty_since = Some(now);
+        self.persist_dirty_since = Some(now);
+    }
+
+    fn mark_persist_dirty(&mut self) {
+        self.persist_dirty_since = Some(Instant::now());
+    }
+
+    /// Snapshot of the current panel/window state as persisted
+    /// [`Settings`]. Title/author buffers are deliberately not part
+    /// of it: they are per-book export overrides, not preferences.
+    fn settings_snapshot(&self) -> Settings {
+        Settings {
+            device: if self.settings.device == Device::X3 {
+                "X3".to_string()
+            } else {
+                "X4".to_string()
+            },
+            quality: match self.settings.quality {
+                Quality::OneBit => "one_bit".to_string(),
+                Quality::TwoBit => "two_bit".to_string(),
+            },
+            font_face: self.settings.typography.font_face.clone(),
+            font_size: self.settings.typography.font_size,
+            line_spacing_pct: self.settings.typography.line_spacing_pct,
+            margin: self.settings.typography.margin,
+            alignment: self.settings.typography.alignment,
+            hyphenation: self.hyphenation,
+            dither: self.settings.dither,
+            dither_strength: self.settings.dither_strength,
+            compress: self.compress,
+            window_width: self.window_size[0],
+            window_height: self.window_size[1],
+        }
+    }
+
+    /// Save settings once they have been stable for [`DEBOUNCE`],
+    /// skipping the write when nothing actually changed.
+    fn maybe_save_settings(&mut self) {
+        let Some(since) = self.persist_dirty_since else {
+            return;
+        };
+        if since.elapsed() < DEBOUNCE {
+            return;
+        }
+        self.persist_dirty_since = None;
+        let snapshot = self.settings_snapshot();
+        if snapshot != self.persisted {
+            snapshot.save();
+            self.persisted = snapshot;
+        }
+    }
+
+    /// Restore all persisted settings to their defaults: panel
+    /// state, the tracked window size (via a viewport command), a
+    /// debounced rerun if a book is open, and a debounced save.
+    fn reset_settings(&mut self, ctx: &egui::Context) {
+        let defaults = Settings::default();
+        self.settings = defaults.to_convert_settings();
+        self.hyphenation = defaults.hyphenation;
+        self.compress = defaults.compress;
+        self.window_size = [defaults.window_width, defaults.window_height];
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
+            defaults.window_width,
+            defaults.window_height,
+        )));
+        self.mark_dirty();
     }
 
     /// Settings as sent to the worker: the panel state plus the
@@ -229,13 +328,18 @@ impl App {
                 }
                 Event::Exported(path) => {
                     self.exporting = false;
+                    self.export_phase = None;
                     self.status = Some(format!("Saved {}", path.display()));
+                }
+                Event::ExportPhase(phase) => {
+                    self.export_phase = Some(phase);
                 }
                 Event::Error(message) => {
                     if self.exporting {
                         // Terminal export failure (no `Done` follows):
                         // show it and stay usable.
                         self.exporting = false;
+                        self.export_phase = None;
                     } else {
                         self.run_error = true;
                     }
@@ -338,6 +442,7 @@ impl App {
             .save_file();
         let Some(path) = picked else { return };
         self.exporting = true;
+        self.export_phase = None;
         self.error = None;
         self.status = None;
         // Current title/author buffers ride along so an
@@ -393,8 +498,24 @@ impl App {
         }
         match page_bytes_to_color_image(bytes) {
             Ok(image) => {
-                self.preview_texture =
-                    Some(ctx.load_texture("page-preview", image, egui::TextureOptions::NEAREST));
+                // Reuse the existing handle when the page size is
+                // unchanged (the common case when flipping pages);
+                // a device switch changes the size, so allocate then.
+                let reusable = self
+                    .preview_texture
+                    .as_ref()
+                    .is_some_and(|t| t.size() == image.size);
+                if reusable {
+                    if let Some(texture) = &mut self.preview_texture {
+                        texture.set(image, egui::TextureOptions::NEAREST);
+                    }
+                } else {
+                    self.preview_texture = Some(ctx.load_texture(
+                        "page-preview",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    ));
+                }
             }
             Err(e) => {
                 self.error = Some(format!("preview decode failed: {e}"));
@@ -632,8 +753,15 @@ impl App {
                     ui.separator();
 
                     // Export-only options (no rerun needed): handled at
-                    // export time, so they deliberately do not mark dirty.
-                    ui.checkbox(&mut self.compress, "Compress (XTCZ)");
+                    // export time, so they deliberately do not mark dirty
+                    // (but they are persisted like everything else).
+                    if ui.checkbox(&mut self.compress, "Compress (XTCZ)").changed() {
+                        self.mark_persist_dirty();
+                    }
+
+                    if ui.button("Reset settings").clicked() {
+                        self.reset_settings(ui.ctx());
+                    }
 
                     if let Some(meta) = &self.metadata {
                         ui.label(format!("Book: {} — {}", meta.title, meta.author))
@@ -744,9 +872,9 @@ impl App {
                     };
                     let label = match self.progress {
                         Some((done, total)) => {
-                            format!("Converting… {done} / {total} pages")
+                            format!("Rendering page {done} / {total}")
                         }
-                        None => "Converting…".to_string(),
+                        None => "Paginating…".to_string(),
                     };
                     ui.label(label);
                     ui.add(
@@ -762,7 +890,16 @@ impl App {
                         self.worker.send(Command::Cancel);
                     }
                 } else if self.exporting {
-                    ui.label("Exporting…");
+                    let label = match self.export_phase {
+                        Some(phase) => format!("Exporting — {phase}…"),
+                        None => "Exporting…".to_string(),
+                    };
+                    ui.label(label);
+                    ui.add(
+                        egui::ProgressBar::new(0.0)
+                            .animate(true)
+                            .desired_width(180.0),
+                    );
                 } else if let Some(status) = &self.status {
                     ui.label(status.clone());
                 }
@@ -795,7 +932,14 @@ impl App {
                 }
                 None => {
                     if self.converting {
-                        ui.label("Converting…");
+                        match self.progress {
+                            Some((done, total)) => {
+                                ui.label(format!("Rendering page {done} / {total}"));
+                            }
+                            None => {
+                                ui.label("Paginating…");
+                            }
+                        }
                     } else if count == 0 {
                         ui.label("Open an EPUB to preview it here.");
                     } else {
@@ -814,6 +958,15 @@ impl Default for App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Final save: covers a change made within the debounce
+        // window just before the window was closed.
+        let snapshot = self.settings_snapshot();
+        if snapshot != self.persisted {
+            snapshot.save();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.handle_keyboard(ctx);
@@ -826,12 +979,29 @@ impl eframe::App for App {
         // debounce; a matured debounce sends `Apply` (see above).
         self.maybe_send_apply();
 
+        // Track the window size for persistence (1px tolerance so
+        // float jitter around a resting size does not churn saves).
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let size = rect.size();
+            if (size.x - self.window_size[0]).abs() >= 1.0
+                || (size.y - self.window_size[1]).abs() >= 1.0
+            {
+                self.window_size = [size.x, size.y];
+                self.mark_persist_dirty();
+            }
+        }
+        self.maybe_save_settings();
+
         self.ensure_preview_texture(ctx);
         self.center_preview(ctx);
 
         // The worker runs on its own thread, so keep polling while a
         // run or export is in flight (and while a debounce is pending).
-        if self.converting || self.exporting || self.dirty_since.is_some() {
+        if self.converting
+            || self.exporting
+            || self.dirty_since.is_some()
+            || self.persist_dirty_since.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -895,6 +1065,46 @@ mod tests {
             Some(PathBuf::from("T.xtcz"))
         );
         assert_eq!(export_default_path("T", None, false), None);
+    }
+
+    #[test]
+    fn settings_snapshot_reflects_panel_state() {
+        // Every field is set explicitly here, so the test does not
+        // depend on whatever `Settings::load` finds on this machine.
+        let mut app = App::new();
+        app.settings.device = Device::X3;
+        app.settings.quality = Quality::TwoBit;
+        app.settings.typography.font_face = "Crimson Pro".to_string();
+        app.settings.typography.font_size = 24;
+        app.settings.typography.line_spacing_pct = 140;
+        app.settings.typography.margin = 20;
+        app.settings.typography.alignment = 0;
+        app.hyphenation = true;
+        app.settings.dither = true;
+        app.settings.dither_strength = 0.25;
+        app.compress = true;
+        app.window_size = [900.0, 640.0];
+
+        let s = app.settings_snapshot();
+        assert_eq!(s.device, "X3");
+        assert_eq!(s.quality, "two_bit");
+        assert_eq!(s.font_face, "Crimson Pro");
+        assert_eq!(s.font_size, 24);
+        assert_eq!(s.line_spacing_pct, 140);
+        assert_eq!(s.margin, 20);
+        assert_eq!(s.alignment, 0);
+        assert!(s.hyphenation);
+        assert!(s.dither);
+        assert_eq!(s.dither_strength, 0.25);
+        assert!(s.compress);
+        assert_eq!(s.window_width, 900.0);
+        assert_eq!(s.window_height, 640.0);
+
+        // And the snapshot maps back onto the same conversion state.
+        let back = s.to_convert_settings();
+        assert_eq!(back.device, Device::X3);
+        assert_eq!(back.quality, Quality::TwoBit);
+        assert_eq!(back.typography.font_size, 24);
     }
 
     #[test]

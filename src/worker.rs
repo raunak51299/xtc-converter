@@ -144,6 +144,10 @@ pub enum Event {
     /// No `Done` follows an export — dismiss export progress on this
     /// (or on `Error`) instead.
     Exported(PathBuf),
+    /// Progress phase of an in-flight `Export` ("Compressing" for
+    /// XTCZ wrapping, then "Writing"); purely informational for the
+    /// progress display, so handlers may ignore it.
+    ExportPhase(&'static str),
     /// Terminal event of a failed `Export` (no `Done` follows), or a
     /// failure inside an `Open`/`Apply` run (where `Done` follows
     /// immediately after).
@@ -725,11 +729,13 @@ fn do_export(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xtcz"));
     let bytes = if compressed {
+        emit(ev_tx, Event::ExportPhase("Compressing"));
         xtc_core::xtcz::wrap(&bytes)
     } else {
         bytes
     };
 
+    emit(ev_tx, Event::ExportPhase("Writing"));
     match write_temp_then_rename(dest, &bytes) {
         Ok(()) => emit(ev_tx, Event::Exported(dest.to_path_buf())),
         Err(message) => emit(ev_tx, Event::Error(message)),
