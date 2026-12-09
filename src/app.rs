@@ -54,8 +54,18 @@ pub struct App {
     settings: ConvertSettings,
     /// Title/author text-edit buffers. Empty means "use the book's",
     /// so they are not overwritten when `Opened` refreshes metadata.
+    /// Edits are metadata-only: they deliberately do not mark dirty
+    /// (no rerun — pagination is unaffected) and are sent with the
+    /// `Export` command, so an edit-then-immediate-export embeds them.
     title_buffer: String,
     author_buffer: String,
+    /// Quality of the last successfully completed run, recorded from
+    /// the committed pages' own format tag at commit time (see
+    /// `quality_of_first_page`). The export filename extension is
+    /// derived from this — never from the current panel selection,
+    /// which can disagree while a rerun is debouncing or after one
+    /// is cancelled.
+    completed_quality: Option<Quality>,
     hyphenation: bool,
     compress: bool,
     preview_texture: Option<egui::TextureHandle>,
@@ -94,6 +104,7 @@ impl App {
             settings: ConvertSettings::default(),
             title_buffer: String::new(),
             author_buffer: String::new(),
+            completed_quality: None,
             hyphenation: false,
             compress: false,
             preview_texture: None,
@@ -238,6 +249,10 @@ impl App {
                     if !self.run_error && self.pending_complete() {
                         self.pages = std::mem::take(&mut self.pending_pages);
                         self.pending_page_count = 0;
+                        // The committed pages' format snapshot: export
+                        // labels itself from this, not the panel.
+                        self.completed_quality =
+                            self.pages.first().and_then(|p| quality_of_first_page(p));
                         self.pages_version += 1;
                     } else {
                         // Cancelled or failed rerun: discard the staged
@@ -284,6 +299,7 @@ impl App {
         self.status = None;
         self.run_error = false;
         self.book_open = false;
+        self.completed_quality = None;
         self.preview_texture = None;
         self.texture_page = None;
         self.pages_version += 1;
@@ -295,49 +311,42 @@ impl App {
         if self.pages.is_empty() || self.exporting {
             return;
         }
-        let ext = if self.compress {
-            "xtcz"
-        } else {
-            match self.settings.quality {
-                Quality::OneBit => "xtc",
-                Quality::TwoBit => "xtch",
-            }
+        // Extension from the COMPLETED snapshot's quality (plus the
+        // export-time compress choice) — never the current panel
+        // quality, which may belong to a debounce-pending or
+        // cancelled rerun and would mislabel the file. No completed
+        // snapshot means no export at all.
+        let title = nonempty(self.title_buffer.clone())
+            .or_else(|| self.metadata.as_ref().map(|m| m.title.clone()))
+            .unwrap_or_default();
+        let Some(default_path) =
+            export_default_path(&title, self.completed_quality, self.compress)
+        else {
+            return;
         };
+        let default_name = default_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "book.xtc".to_string());
+        let ext = default_path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "xtc".to_string());
         let picked = rfd::FileDialog::new()
-            .set_file_name(self.default_export_name(ext))
+            .set_file_name(default_name)
             .add_filter("XTC book", &[ext])
             .save_file();
         let Some(path) = picked else { return };
         self.exporting = true;
         self.error = None;
         self.status = None;
-        self.worker.send(Command::Export(path));
-    }
-
-    fn default_export_name(&self, ext: &str) -> String {
-        let title = nonempty(self.title_buffer.clone())
-            .or_else(|| self.metadata.as_ref().map(|m| m.title.clone()))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "book".to_string());
-        let sanitized: String = title
-            .chars()
-            .map(|c| {
-                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                    || c.is_control()
-                {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let sanitized = sanitized.trim_end_matches(['.', ' ']);
-        let base = if sanitized.is_empty() {
-            "book"
-        } else {
-            sanitized
-        };
-        format!("{base}.{ext}")
+        // Current title/author buffers ride along so an
+        // edit-then-immediate-export embeds them (no rerun needed).
+        self.worker.send(Command::Export {
+            path,
+            title_override: nonempty(self.title_buffer.clone()),
+            author_override: nonempty(self.author_buffer.clone()),
+        });
     }
 
     /// Send the debounced `Apply` once settings have been stable for
@@ -478,7 +487,12 @@ impl App {
 
                 ui.separator();
 
-                let can_export = !self.pages.is_empty() && !self.exporting && !self.converting;
+                // Exportable only with a completed snapshot whose
+                // quality can label the file correctly.
+                let can_export = !self.pages.is_empty()
+                    && self.completed_quality.is_some()
+                    && !self.exporting
+                    && !self.converting;
                 if ui
                     .add_enabled(can_export, egui::Button::new("Export…"))
                     .clicked()
@@ -747,6 +761,8 @@ impl App {
                         // the converting state and discard staged pages.
                         self.worker.send(Command::Cancel);
                     }
+                } else if self.exporting {
+                    ui.label("Exporting…");
                 } else if let Some(status) = &self.status {
                     ui.label(status.clone());
                 }
@@ -821,11 +837,77 @@ impl eframe::App for App {
     }
 }
 
+/// Format snapshot of an encoded page from its own header tag
+/// (`XTG\0` = 1-bit, `XTH\0` = 2-bit). Deriving the completed
+/// quality from the committed bytes — rather than tracking which
+/// run is in flight — cannot disagree with the pages being exported,
+/// even when Applies are sent mid-run, coalesced by the worker, or
+/// cancelled.
+fn quality_of_first_page(bytes: &[u8]) -> Option<Quality> {
+    if bytes.starts_with(b"XTG\0") {
+        Some(Quality::OneBit)
+    } else if bytes.starts_with(b"XTH\0") {
+        Some(Quality::TwoBit)
+    } else {
+        None
+    }
+}
+
+/// Default export path from the COMPLETED snapshot's quality plus
+/// the export-time compress choice. `None` when no run has completed
+/// (nothing exportable, so no filename may be offered).
+fn export_default_path(
+    title: &str,
+    completed_quality: Option<Quality>,
+    compressed: bool,
+) -> Option<std::path::PathBuf> {
+    completed_quality.map(|quality| crate::export::export_path_for(title, quality, compressed))
+}
+
 /// Empty/whitespace-only text becomes `None` (fall back to book data).
 fn nonempty(text: String) -> Option<String> {
     if text.trim().is_empty() {
         None
     } else {
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn export_extension_comes_from_completed_snapshot_quality() {
+        // Even if the panel has since switched quality, the offered
+        // filename must label the completed snapshot's format.
+        assert_eq!(
+            export_default_path("T", Some(Quality::OneBit), false),
+            Some(PathBuf::from("T.xtc"))
+        );
+        assert_eq!(
+            export_default_path("T", Some(Quality::TwoBit), false),
+            Some(PathBuf::from("T.xtch"))
+        );
+        assert_eq!(
+            export_default_path("T", Some(Quality::TwoBit), true),
+            Some(PathBuf::from("T.xtcz"))
+        );
+        assert_eq!(export_default_path("T", None, false), None);
+    }
+
+    #[test]
+    fn snapshot_quality_comes_from_committed_page_tag() {
+        assert_eq!(
+            quality_of_first_page(b"XTG\0rest"),
+            Some(Quality::OneBit)
+        );
+        assert_eq!(
+            quality_of_first_page(b"XTH\0rest"),
+            Some(Quality::TwoBit)
+        );
+        assert_eq!(quality_of_first_page(b""), None);
+        assert_eq!(quality_of_first_page(b"????"), None);
     }
 }

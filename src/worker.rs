@@ -102,7 +102,15 @@ pub enum Command {
     Apply(ConvertSettings),
     /// Export the last successfully completed run. Terminal event is
     /// [`Event::Exported`] or [`Event::Error`]; no `Done` follows.
-    Export(PathBuf),
+    /// `title_override`/`author_override` are applied at export time
+    /// (non-empty values win over the book metadata; `None`/empty
+    /// falls back to it) — they are authoritative, so an edit made
+    /// after the last completed run is embedded without a rerun.
+    Export {
+        path: PathBuf,
+        title_override: Option<String>,
+        author_override: Option<String>,
+    },
     /// Cancel the most recently sent `Open`/`Apply` run. Applied at
     /// send time via the generation counter; the queued command itself
     /// is a no-op. Cancelling with no run active or queued emits no
@@ -233,7 +241,7 @@ impl WorkerHandle {
                     state.cancelled_run_id = state.next_run_id;
                     0
                 }
-                Command::Export(_) => 0,
+                Command::Export { .. } => 0,
             }
         };
         // If the worker thread has exited there is nobody to notify.
@@ -347,7 +355,17 @@ fn worker_main(
                 // With no book open, Apply only stores the settings
                 // (and emits no event).
             }
-            Command::Export(path) => do_export(&state, &path, &ev_tx),
+            Command::Export {
+                path,
+                title_override,
+                author_override,
+            } => do_export(
+                &state,
+                &path,
+                title_override.as_deref(),
+                author_override.as_deref(),
+                &ev_tx,
+            ),
         }
     }
 }
@@ -630,40 +648,30 @@ fn dither_rects_only(
     }
 }
 
-/// Convert the worker's 1-based TOC into container chapters with
-/// inclusive ranges clamped to `1..=page_count`.
-fn container_chapters(toc: &[TocChapter], page_count: usize) -> Vec<container::Chapter> {
-    let total = (page_count.max(1)).min(u16::MAX as usize) as u16;
-    toc.iter()
-        .enumerate()
-        .map(|(i, ch)| {
-            let start = ch.start_page.clamp(1, total);
-            let end = match toc.get(i + 1) {
-                Some(next) => next.start_page.saturating_sub(1).clamp(start, total),
-                None => total.max(start),
-            };
-            container::Chapter {
-                name: ch.title.clone(),
-                start_page: start,
-                end_page: end,
-            }
-        })
-        .collect()
-}
-
-fn do_export(state: &State, dest: &Path, ev_tx: &mpsc::Sender<Event>) {
+fn do_export(
+    state: &State,
+    dest: &Path,
+    title_override: Option<&str>,
+    author_override: Option<&str>,
+    ev_tx: &mpsc::Sender<Event>,
+) {
     // Only a successfully completed run is exportable. Its snapshot
     // quality (not the current settings, which may belong to a later
     // cancelled/failed rerun) determines the container format, so the
     // format tag always matches the stored pages.
-    let Some(completed) = state.completed.as_ref() else {
-        emit(ev_tx, Event::Error("no pages to export".to_string()));
-        return;
-    };
-    if completed.pages.pages.is_empty() {
-        emit(ev_tx, Event::Error("no pages to export".to_string()));
+    let page_count = state
+        .completed
+        .as_ref()
+        .map(|c| c.pages.pages.len())
+        .unwrap_or(0);
+    if let Err(message) = crate::export::ensure_exportable(page_count) {
+        emit(ev_tx, Event::Error(message));
         return;
     }
+    let completed = state
+        .completed
+        .as_ref()
+        .expect("page_count > 0 implies a completed book");
     let format = match completed.quality {
         Quality::OneBit => PageFormat::Xtg,
         Quality::TwoBit => PageFormat::Xth,
@@ -678,22 +686,22 @@ fn do_export(state: &State, dest: &Path, ev_tx: &mpsc::Sender<Event>) {
             data: data.clone(),
         })
         .collect();
-    let chapters = container_chapters(&completed.toc, pages.len());
+    let chapters = crate::export::chapters_from_toc(&completed.toc, pages.len());
 
+    // The Export command's overrides are authoritative: non-empty
+    // values win, otherwise the completed book's metadata is used.
+    // Stored settings overrides are deliberately not consulted here:
+    // they may be stale (or set before the user cleared the field),
+    // and consulting them would drop an edit-then-immediate-export.
     let meta = &completed.metadata;
-    let settings = &state.settings;
-    let title = settings
-        .title_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&meta.title)
-        .to_string();
-    let author = settings
-        .author_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&meta.author)
-        .to_string();
+    let pick = |override_: Option<&str>, fallback: &String| {
+        override_
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let title = pick(title_override, &meta.title);
+    let author = pick(author_override, &meta.author);
     let create_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
@@ -942,7 +950,11 @@ mod tests {
         let w = WorkerHandle::spawn();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("none.xtc");
-        w.send(Command::Export(dest.clone()));
+        w.send(Command::Export {
+                    path: dest.clone(),
+                    title_override: None,
+                    author_override: None,
+                });
         let events = collect_until(&w, Duration::from_secs(60), |e| {
             matches!(e, Event::Exported(_) | Event::Error(_))
         });
@@ -974,7 +986,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("mini.xtc");
-        w.send(Command::Export(dest.clone()));
+        w.send(Command::Export {
+                    path: dest.clone(),
+                    title_override: None,
+                    author_override: None,
+                });
         let events = collect_until(&w, Duration::from_secs(60), |e| {
             matches!(e, Event::Exported(_) | Event::Error(_))
         });
@@ -1003,7 +1019,11 @@ mod tests {
         let xtc_path = dir.path().join("mini.xtc");
         let xtcz_path = dir.path().join("mini.xtcz");
         for dest in [&xtc_path, &xtcz_path] {
-            w.send(Command::Export(dest.clone()));
+            w.send(Command::Export {
+                    path: dest.clone(),
+                    title_override: None,
+                    author_override: None,
+                });
             let events = collect_until(&w, Duration::from_secs(60), |e| {
                 matches!(e, Event::Exported(_) | Event::Error(_))
             });
@@ -1028,5 +1048,41 @@ mod tests {
             }
         }
         assert_eq!(unwrapped, xtc);
+    }
+
+    #[test]
+    fn export_embeds_export_time_title_author_overrides() {
+        // Regression: an edit-then-immediate-export (no Apply/rerun in
+        // between) must embed the edited metadata, not stale stored
+        // settings or the book's original values.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let _ = collect_until_done(&w, Duration::from_secs(60));
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("edited.xtc");
+        w.send(Command::Export {
+            path: dest.clone(),
+            title_override: Some("Edited Title".to_string()),
+            author_override: Some("Edited Author".to_string()),
+        });
+        let events = collect_until(&w, Duration::from_secs(60), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Exported(p) if *p == dest)),
+            "{events:?}"
+        );
+        let bytes = std::fs::read(&dest).unwrap();
+        // Metadata block at offset 56: title 128 bytes, author 64.
+        let field = |start: usize, len: usize| -> String {
+            let raw = &bytes[56 + start..56 + start + len];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        };
+        assert_eq!(field(0, 128), "Edited Title");
+        assert_eq!(field(128, 64), "Edited Author");
     }
 }
