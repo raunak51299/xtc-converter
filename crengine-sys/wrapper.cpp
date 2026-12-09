@@ -16,6 +16,11 @@
 #include <crhyphman.h>
 #include <crprops.h>
 #include <lvgraydrawbuf.h>
+#include <lvcolordrawbuf.h>
+#include <ldomnode.h>
+#include <ldomnodecallback.h>
+#include <ldomxrange.h>
+#include <lvpagesplitter.h>
 #include <lvtocitem.h>
 #include <lvpagesplitter.h>
 #include <lvstring.h>
@@ -221,6 +226,44 @@ void copyUtf8(const lString32& s, char* dst, int cap) {
     std::memcpy(dst, u8.c_str(), n);
     dst[n] = '\0';
 }
+
+// Collects the absolute document rects of every <img>/<image> element
+// in a page range. Mirrors LVDocView::getPageImageCount's traversal
+// (lvdocview.cpp ImageCounter). The rect itself comes from
+// ldomXPointer::getRect(extended=true): for an image object word it
+// returns the formatted-text word rect (image width, line height) in
+// document coordinates. ldomNode::getAbsRect is NOT usable for most
+// images — inline <img> nodes have a 0x0 render rect (their size
+// lives on the formatted-text object word, cf. the mini fixture's
+// <p><img></p>); it remains as a fallback for block-boxed images.
+// Rects are later mapped to page pixels with
+// LVDocView::docToWindowPoint.
+struct ImageRectCollector : public ldomNodeCallback {
+    std::vector<lvRect> rects;
+    void onText(ldomXRange*) override {}
+    bool onElement(ldomXPointerEx* ptr) override {
+        if (!ptr) {
+            return true;
+        }
+        ldomNode* node = ptr->getNode();
+        if (!node) {
+            return true;
+        }
+        lString32 nodeName = node->getNodeName();
+        if (nodeName == "img" || nodeName == "image") {
+            lvRect rc;
+            bool ok = ptr->getRect(rc, true);
+            if (!ok || rc.width() <= 0 || rc.height() <= 0) {
+                node->getAbsRect(rc);
+                ok = rc.width() > 0 && rc.height() > 0;
+            }
+            if (ok) {
+                rects.push_back(rc);
+            }
+        }
+        return true;
+    }
+};
 
 void collectToc(LVTocItem* item, bool show_cover, std::vector<std::pair<std::string, int>>& out) {
     if (!item) {
@@ -538,7 +581,25 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
     }
     int w = b->width;
     int h = b->height;
-    LVGrayDrawBuf drawbuf(w, h, 8);
+    // Render into a 32bpp COLOR buffer, then convert to gray here.
+    // Rendering straight into an 8bpp LVGrayDrawBuf is broken for
+    // rescaled images in pinned crengine-ng: LVGrayDrawBuf::
+    // DrawRescaled's 8bpp branch does `dithered = cl; *dst =
+    // (lUInt8)dithered`, i.e. it keeps only the BLUE channel of the
+    // ARGB source color (lvgraydrawbuf.cpp, _bpp>=3 else-branch).
+    // That path is exactly how the generated cover page is drawn
+    // (drawCoverTo -> DrawRescaled from an LVColorDrawBuf), so on the
+    // "How Not to Be Wrong" cover the cyan subtitle (blue=221) came
+    // out near-white and the yellow NYT badge (blue=18) solid black,
+    // while the correct crengine rgbToGray values are 152 and 187.
+    // LVColorDrawBuf::DrawRescaled stores the full ARGB value, and
+    // in-flow images already composite correctly into a color buf,
+    // so converting (r + 2*g + b) >> 2 here (crengine's own rgbToGray,
+    // lvdrawbuf_utils.cpp) fixes every image path at once. The alpha
+    // byte is ignored: opaque image pixels carry the inverted-alpha
+    // convention (0 = opaque) and semi-transparent pixels are already
+    // composited over the cleared background by the draw callbacks.
+    LVColorDrawBuf drawbuf(w, h, 32);
     drawbuf.Clear(b->view->getBackgroundColor());
     b->view->SetPos((*pages)[page_index]->start, false);
     b->view->drawPageTo(&drawbuf, *(*pages)[page_index], NULL, total, getBasePage(pages));
@@ -547,9 +608,13 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
     int dh = drawbuf.GetHeight();
     b->last_page.assign((size_t)dw * (size_t)dh, 0);
     for (int y = 0; y < dh; y++) {
-        unsigned char* line = drawbuf.GetScanLine(y);
-        if (line) {
-            std::memcpy(&b->last_page[(size_t)y * (size_t)dw], line, (size_t)dw);
+        for (int x = 0; x < dw; x++) {
+            lUInt32 cl = drawbuf.GetPixel(x, y);
+            lUInt32 r = (cl >> 16) & 0xFF;
+            lUInt32 g = (cl >> 8) & 0xFF;
+            lUInt32 bl = cl & 0xFF;
+            b->last_page[(size_t)y * (size_t)dw + (size_t)x] =
+                (unsigned char)((r + g + g + bl) >> 2);
         }
     }
     if (out_width) *out_width = dw;
@@ -558,13 +623,80 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
 }
 
 int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity) {
-    (void)book;
-    (void)page_index;
-    (void)out;
-    (void)capacity;
-    // crengine-ng @3068d97 exposes no public per-page image-rectangle
-    // accessor (checked lvdocview.h), so there is nothing to report yet.
-    return 0;
+    if (!book || capacity <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    XtcBookImpl* b = impl(book);
+    if (!b->view || !b->view->isDocumentOpened()) {
+        return 0;
+    }
+    int total = ensurePaginated(b);
+    if (page_index < 0 || page_index >= total) {
+        return 0;
+    }
+    LVRendPageList* pages = b->view->getPageList();
+    if (!pages || page_index >= pages->length()) {
+        return 0;
+    }
+    LVRendPageInfo* page = (*pages)[page_index];
+    std::vector<XtcRect> found;
+    if (page->flags & RN_PAGE_TYPE_COVER) {
+        // Generated cover page (drawCoverTo): the whole page is the
+        // cover image, so the caller may dither the full page rect.
+        // (getPageDocumentRange returns null for cover pages.)
+        found.push_back(XtcRect{0, 0, b->width, b->height});
+    } else {
+        // Position the view on this page so docToWindowPoint maps
+        // document coordinates onto this page's pixels, then walk
+        // the page's document range collecting <img>/<image> nodes.
+        b->view->SetPos(page->start, false);
+        LVRef<ldomXRange> range = b->view->getPageDocumentRange(page_index);
+        if (!range.isNull()) {
+            ImageRectCollector collector;
+            range->forEach(&collector);
+            lvRect margins = b->view->getPageMargins();
+            for (const lvRect& drc : collector.rects) {
+                lvPoint tl(drc.left, drc.top);
+                lvPoint br(drc.right, drc.bottom);
+                int rx, ry, rw, rh;
+                if (b->view->docToWindowPoint(tl, false, false) &&
+                    b->view->docToWindowPoint(br, true, false)) {
+                    rx = tl.x;
+                    ry = tl.y;
+                    rw = br.x - tl.x;
+                    rh = br.y - tl.y;
+                } else {
+                    // Fallback (image extends past the page edges):
+                    // manual doc->page mapping as in drawPageTo.
+                    rx = drc.left + margins.left;
+                    ry = drc.top - page->start + margins.top;
+                    rw = drc.width();
+                    rh = drc.height();
+                }
+                if (rw <= 0 || rh <= 0) {
+                    continue;
+                }
+                XtcRect rect{rx, ry, rw, rh};
+                bool dup = false;
+                for (const XtcRect& seen : found) {
+                    if (seen.x == rect.x && seen.y == rect.y && seen.w == rect.w &&
+                        seen.h == rect.h) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    found.push_back(rect);
+                }
+            }
+        }
+    }
+    int n = (int)std::min(found.size(), (size_t)capacity);
+    for (int i = 0; i < n; i++) {
+        out[i] = found[(size_t)i];
+    }
+    return n;
 }
 
 int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages, int capacity) {

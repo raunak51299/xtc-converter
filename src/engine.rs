@@ -323,12 +323,15 @@ impl Engine {
         Ok(Some(unsafe { std::slice::from_raw_parts(raw, len) }))
     }
 
-    /// Image rectangles on page `index` (0-based).
+    /// Image rectangles on page `index` (0-based), in page pixels
+    /// (may extend past the page edges; callers clamp).
     ///
-    /// Note: pinned crengine-ng exposes no per-page image-rectangle
-    /// accessor, so the FFI currently always reports none and this
-    /// returns an empty vector; the API shape is kept for when the
-    /// accessor lands.
+    /// Real per-page rects from the wrapper: <img>/<image> elements
+    /// in the page's document range, mapped via docToWindowPoint.
+    /// A generated cover page reports one full-page rect. Text-only
+    /// pages return an empty vector. Note CSS background images are
+    /// not <img> elements and are not reported (they are drawn as
+    /// node backgrounds, not image nodes).
     pub fn image_rects(&mut self, index: usize) -> Vec<Rect> {
         let Ok(page) = i32::try_from(index) else {
             return Vec::new();
@@ -458,6 +461,35 @@ mod tests {
         assert!(
             buf.iter().any(|&p| p >= 128),
             "page 0 must contain light pixels"
+        );
+    }
+
+    #[test]
+    fn image_rects_reports_fixture_image() {
+        // The mini fixture's chapter 1 embeds image1.png. At least
+        // one paginated page must report a sane rect for it (real
+        // per-page rects via getPageDocumentRange + getAbsRect +
+        // docToWindowPoint in the wrapper), and rects must lie
+        // (mostly) inside the 480x800 page.
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device::X4);
+        e.set_typography(&Typography::default());
+        let pages = e.paginate().unwrap();
+        let mut found = Vec::new();
+        for index in 0..pages {
+            for rect in e.image_rects(index) {
+                assert!(rect.w > 0 && rect.h > 0, "rect {rect:?} must have area");
+                assert!(
+                    rect.x >= -480 && rect.x < 480 && rect.y >= -800 && rect.y < 800,
+                    "rect {rect:?} must overlap the page"
+                );
+                found.push(rect);
+            }
+        }
+        assert!(
+            !found.is_empty(),
+            "fixture image must be reported on some page (pages={pages})"
         );
     }
 

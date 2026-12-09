@@ -83,8 +83,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         // Mirrors the app/worker defaults: X4, 1-bit, the default
-        // typography, no dithering, uncompressed, initial window size
-        // from `main`.
+        // typography, image dithering ON (real image rects now;
+        // text stays plain-quantized), uncompressed, initial window
+        // size from `main`.
         let typo = Typography::default();
         Settings {
             device: "X4".to_string(),
@@ -102,7 +103,7 @@ impl Default for Settings {
             hyph_mode: 0,
             hyph_language_override: None,
             negative: false,
-            dither: false,
+            dither: true,
             dither_strength: 1.0,
             compress: false,
             window_width: 1100.0,

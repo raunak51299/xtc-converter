@@ -36,8 +36,12 @@ int      xtc_book_page_count(XtcBook* book);
  * Returns NULL on failure. */
 const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
                                           int* out_width, int* out_height);
-/* NOTE: crengine-ng @3068d97 has no public per-page image-rectangle
- * accessor, so this currently always returns 0. */
+/* Image rectangles on a page, in page pixels (may extend past the
+ * page edges; callers clamp). Collected by walking the page's
+ * document range for <img>/<image> elements (ldomNode::getAbsRect +
+ * LVDocView::docToWindowPoint); a generated cover page
+ * (RN_PAGE_TYPE_COVER) reports one full-page rect. Returns the
+ * number of rects written (<= capacity). */
 int      xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity);
 int      xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages, int capacity);
 void     xtc_book_metadata(XtcBook* book, char* title, int title_cap,

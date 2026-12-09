@@ -102,7 +102,13 @@ impl Default for ConvertSettings {
             typography: Typography::default(),
             orientation: 0,
             negative: false,
-            dither: false,
+            // ON by default now that image rects are real (cover page
+            // = full-page rect; in-flow <img>/<image> rects from the
+            // wrapper): only image areas dither, text is always
+            // plain-quantized, so there is no text combing. With
+            // dithering off, mid-gray image tones (e.g. a cyan cover
+            // subtitle at gray 152) threshold to white and vanish.
+            dither: true,
             dither_strength: 1.0,
             title_override: None,
             author_override: None,
@@ -683,6 +689,27 @@ fn run_conversion(
             return;
         }
 
+        // Image rects are in unrotated page coordinates; fetch them
+        // before any rotation and map them if we rotate below.
+        let rects: Vec<Rect> = if settings.dither {
+            let rects = engine.image_rects(index);
+            if settings.orientation == 2 {
+                rects
+                    .iter()
+                    .map(|r| Rect {
+                        x: width as i32 - r.x - r.w,
+                        y: height as i32 - r.y - r.h,
+                        w: r.w,
+                        h: r.h,
+                    })
+                    .collect()
+            } else {
+                rects
+            }
+        } else {
+            Vec::new()
+        };
+
         // Orientation 180°: rotate the rendered buffer (portrait
         // dims unchanged). Done before dithering so the dither
         // direction matches the displayed orientation.
@@ -690,32 +717,29 @@ fn run_conversion(
             rotate_180(&mut gray);
         }
 
-        if settings.dither {
-            let rects = engine.image_rects(index);
-            if rects.is_empty() {
-                // The FFI currently never reports image rects, so an
-                // empty list must not silently disable dithering:
-                // dither the whole page instead.
-                xtc_core::eink::dither_floyd_steinberg(
-                    &mut gray,
-                    width as usize,
-                    height as usize,
-                    levels,
-                    settings.dither_strength,
-                );
-            } else {
-                dither_rects_only(
-                    &mut gray,
-                    width as usize,
-                    height as usize,
-                    &rects,
-                    levels,
-                    settings.dither_strength,
-                );
-            }
+        if settings.dither && !rects.is_empty() {
+            // Image areas only (incl. the generated cover page, whose
+            // rect is the full page): full-strength unclamped-error
+            // Floyd–Steinberg preserves image tones. Text outside
+            // rects is plain-quantized in dither_rects_only, so no
+            // text combing. An empty rect list means a text-only
+            // page (real rects now) — NOT a whole-page dither.
+            // (settings.dither_strength is retained for settings
+            // compatibility; image rects always use strength 1.0,
+            // since partial-strength diffusion systematically loses
+            // mid-gray image tones.)
+            dither_rects_only(
+                &mut gray,
+                width as usize,
+                height as usize,
+                &rects,
+                levels,
+                1.0,
+            );
         }
-        // With dithering disabled the encoders below threshold the raw
-        // gray values themselves, which is the same plain quantization.
+        // With dithering disabled (or no image rects on the page) the
+        // encoders below threshold the raw gray values themselves,
+        // which is the same plain quantization.
 
         // Dark Mode (Negative): invert the final gray buffer (after
         // dither/quantize-equivalent steps, before encode). The
@@ -774,7 +798,8 @@ fn quantize_plain(value: u8, levels: u8) -> u8 {
     }
 }
 
-/// Dither inside `rects` (clamped to the page); quantize the rest plainly.
+/// Dither inside `rects` (clamped to the page) with the
+/// unclamped-error Floyd–Steinberg variant; quantize the rest plainly.
 fn dither_rects_only(
     gray: &mut [u8],
     width: usize,
@@ -803,7 +828,7 @@ fn dither_rects_only(
             let base = (y0 + row) * width + x0;
             in_rect[base..base + rw].fill(true);
         }
-        xtc_core::eink::dither_floyd_steinberg(&mut sub, rw, rh, levels, strength);
+        xtc_core::eink::dither_floyd_steinberg_unclamped(&mut sub, rw, rh, levels, strength);
         for row in 0..rh {
             let dst = (y0 + row) * width + x0;
             gray[dst..dst + rw].copy_from_slice(&sub[row * rw..(row + 1) * rw]);

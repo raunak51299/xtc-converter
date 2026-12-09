@@ -44,6 +44,56 @@ pub fn dither_floyd_steinberg(
     }
 }
 
+/// Like [`dither_floyd_steinberg`], but the diffused error is computed
+/// from the *unclamped* accumulated pixel value instead of the value
+/// clamped to 0..=255.
+///
+/// The clamped variant throws away error whenever diffusion pushes a
+/// pixel out of range (common in image gradients: a bright neighbor
+/// pushed above 255 loses its excess entirely), which systematically
+/// lightens/darkens image tones. Keeping the unclamped error preserves
+/// the local average tone — classic Floyd–Steinberg behavior — which
+/// is what image areas (covers, photos) need. The quantized level
+/// itself is still chosen from the clamped value, so output levels
+/// are identical in kind to the clamped variant.
+pub fn dither_floyd_steinberg_unclamped(
+    gray: &mut [u8],
+    width: usize,
+    height: usize,
+    levels: u8,
+    strength: f32,
+) {
+    debug_assert_eq!(gray.len(), width * height);
+    debug_assert!(matches!(levels, 2 | 4));
+
+    let mut buffer: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let unclamped = buffer[idx];
+            let old = unclamped.clamp(0.0, 255.0);
+            let new = quantize(old, levels);
+            gray[idx] = new;
+
+            let error = (unclamped - new as f32) * strength;
+            if x + 1 < width {
+                buffer[idx + 1] += error * 7.0 / 16.0;
+            }
+            if y + 1 < height {
+                let below = idx + width;
+                if x > 0 {
+                    buffer[below - 1] += error * 3.0 / 16.0;
+                }
+                buffer[below] += error * 5.0 / 16.0;
+                if x + 1 < width {
+                    buffer[below + 1] += error * 1.0 / 16.0;
+                }
+            }
+        }
+    }
+}
+
 fn quantize(value: f32, levels: u8) -> u8 {
     if levels == 4 {
         if value <= 42.0 {
@@ -96,5 +146,49 @@ mod tests {
     fn one_pixel_wide_does_not_panic() {
         let mut gray = vec![100u8; 8];
         dither_floyd_steinberg(&mut gray, 1, 8, 2, 1.0);
+    }
+
+    #[test]
+    fn unclamped_preserves_mid_gray_tone() {
+        // 152 is the measured crengine rgbToGray value of the cyan
+        // subtitle stroke on the "How Not to Be Wrong" cover: plain
+        // 1-bit thresholding (> 127) erases it to white, dithering at
+        // full strength must render it as a ~40%-dark mix.
+        let mut gray = vec![152u8; 64 * 64];
+        dither_floyd_steinberg_unclamped(&mut gray, 64, 64, 2, 1.0);
+        let dark = gray.iter().filter(|&&v| v == 0).count();
+        let frac = dark as f64 / gray.len() as f64;
+        assert!(
+            (0.34..=0.46).contains(&frac),
+            "152-gray dark fraction {frac} (expected ~103/255 = 0.40)"
+        );
+        let mean = gray.iter().map(|&v| v as i32).sum::<i32>() / gray.len() as i32;
+        assert!((mean - 152).abs() <= 12, "mean {mean}");
+    }
+
+    #[test]
+    fn unclamped_diffuses_error_from_out_of_range_values() {
+        // Distinguishing case: pixel0 (120 -> 0, err +120) pushes
+        // pixel1 to 240 + 52.5 = 292.5. Clamped FS loses the excess
+        // (err 0), so pixel2 stays 115 -> 0. Unclamped FS diffuses
+        // (292.5 - 255) * 7/16 = 16.4 into pixel2: 115 + 16.4 = 131.4
+        // -> 255.
+        let mut unclamped = vec![120u8, 240, 115];
+        dither_floyd_steinberg_unclamped(&mut unclamped, 3, 1, 2, 1.0);
+        assert_eq!(unclamped, vec![0, 255, 255]);
+
+        let mut clamped = vec![120u8, 240, 115];
+        dither_floyd_steinberg(&mut clamped, 3, 1, 2, 1.0);
+        assert_eq!(clamped, vec![0, 255, 0]);
+    }
+
+    #[test]
+    fn unclamped_pure_black_and_white_unchanged() {
+        let mut black = vec![0u8; 16];
+        dither_floyd_steinberg_unclamped(&mut black, 4, 4, 2, 1.0);
+        assert!(black.iter().all(|&v| v == 0));
+        let mut white = vec![255u8; 16];
+        dither_floyd_steinberg_unclamped(&mut white, 4, 4, 2, 1.0);
+        assert!(white.iter().all(|&v| v == 255));
     }
 }
