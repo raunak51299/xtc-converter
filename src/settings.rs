@@ -11,12 +11,28 @@
 //! "one_bit"/"two_bit") rather than struct/enum dumps; unknown values
 //! map back to the defaults in [`Settings::to_convert_settings`].
 
-use crate::engine::{Device, Typography};
+use crate::engine::{Device, HyphMode, Typography};
 use crate::worker::{ConvertSettings, Quality};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+/// A user-uploaded custom font: its parsed family name (display and
+/// the face name handed to crengine) and the file name it was copied
+/// to inside the assets font cache dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomFont {
+    pub display: String,
+    pub face: String,
+    pub file_name: String,
+}
 
 /// User settings persisted between runs.
+///
+/// All fields carry `#[serde(default)]` (struct-level, filling from
+/// [`Settings::default`]) so settings files written by older builds —
+/// which lack the parity fields — still load with sensible defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -24,13 +40,35 @@ pub struct Settings {
     pub device: String,
     /// Page quality: "one_bit" or "two_bit".
     pub quality: String,
+    /// "" = Default (EPUB); otherwise a font family name.
     pub font_face: String,
     pub font_size: u16,
+    /// 100..=900 step 100.
+    pub font_weight: u16,
     pub line_spacing_pct: u16,
+    /// 50..=200 (%). 100 = normal.
+    pub word_spacing_pct: u16,
     pub margin: u16,
-    /// 0=left, 1=center, 2=right, 3=justify.
-    pub alignment: u8,
+    /// -1=Default (don't force), 0=left, 1=center, 2=right, 3=justify.
+    /// Stored as i16 so old files with a plain 0..3 number still load.
+    pub alignment: i16,
+    /// True: force `margin` (ignore document margins). Default TRUE
+    /// preserves the pre-parity behavior where margins were always
+    /// forced; rho.sh's own default is unchecked.
+    pub ignore_doc_margins: bool,
+    /// Orientation index: 0=0°, 1=90°, 2=180°, 3=270°.
+    pub orientation: u8,
+    /// Legacy hyphenation on/off (pre-parity files). Kept in sync with
+    /// `hyph_mode` by the app snapshot; `to_convert_settings` treats
+    /// `hyphenation == true` with `hyph_mode == 0` as Dictionary so an
+    /// old install with hyphenation on keeps it on after upgrade.
     pub hyphenation: bool,
+    /// 0=Off, 1=Dictionary, 2=Algorithmic.
+    pub hyph_mode: u8,
+    /// Explicit dictionary language; `None` = Auto (from EPUB).
+    pub hyph_language_override: Option<String>,
+    /// Dark Mode (Negative): invert the grayscale buffer pre-encode.
+    pub negative: bool,
     pub dither: bool,
     /// 0.0..=1.0
     pub dither_strength: f32,
@@ -38,6 +76,8 @@ pub struct Settings {
     pub compress: bool,
     pub window_width: f32,
     pub window_height: f32,
+    /// Custom fonts uploaded by the user (copied into the font cache).
+    pub custom_fonts: Vec<CustomFont>,
 }
 
 impl Default for Settings {
@@ -51,17 +91,80 @@ impl Default for Settings {
             quality: "one_bit".to_string(),
             font_face: typo.font_face,
             font_size: typo.font_size,
+            font_weight: typo.font_weight,
             line_spacing_pct: typo.line_spacing_pct,
+            word_spacing_pct: typo.word_spacing_pct,
             margin: typo.margin,
-            alignment: typo.alignment,
+            alignment: i16::from(typo.alignment),
+            ignore_doc_margins: typo.ignore_doc_margins,
+            orientation: 0,
             hyphenation: false,
+            hyph_mode: 0,
+            hyph_language_override: None,
+            negative: false,
             dither: false,
             dither_strength: 1.0,
             compress: false,
             window_width: 1100.0,
             window_height: 760.0,
+            custom_fonts: Vec::new(),
         }
     }
+}
+
+/// Parse a font file's family name (typographic family preferred,
+/// legacy family as fallback) from its bytes. `None` when the bytes
+/// are not a parseable font or carry no family name.
+pub fn font_family_name(bytes: &[u8]) -> Option<String> {
+    let face = ttf_parser::Face::from_slice(bytes, 0).ok()?;
+    let pick = |id: u16| {
+        face.names()
+            .into_iter()
+            .find(|n| n.name_id == id)
+            .and_then(|n| n.to_string())
+    };
+    pick(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+        .or_else(|| pick(ttf_parser::name_id::FAMILY))
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Copy a user-picked font file into `font_dir` under a unique name
+/// and return its [`CustomFont`] entry. The family name is parsed
+/// from the file; an unparseable file (or one with no family name)
+/// is an error and nothing is copied. Re-registering the same bytes
+/// yields the same entry/file name (content-hash based), so the
+/// caller can dedupe by `face`.
+pub fn register_custom_font(src: &Path, font_dir: &Path) -> std::io::Result<CustomFont> {
+    let bytes = std::fs::read(src)?;
+    let family = font_family_name(&bytes).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no font family name found in {}", src.display()),
+        )
+    })?;
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| e == "ttf" || e == "otf" || e == "ttc")
+        .unwrap_or_else(|| "ttf".to_string());
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let digest = hasher.finish();
+    let stem: String = family
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let file_name = format!("custom-{stem}-{digest:016x}.{ext}");
+    std::fs::create_dir_all(font_dir)?;
+    let dest = font_dir.join(&file_name);
+    if !dest.exists() {
+        std::fs::write(&dest, &bytes)?;
+    }
+    Ok(CustomFont {
+        display: family.clone(),
+        face: family,
+        file_name,
+    })
 }
 
 impl Settings {
@@ -124,13 +227,31 @@ impl Settings {
     /// a hand-edited or corrupted file cannot produce absurd layout.
     pub fn to_convert_settings(&self) -> ConvertSettings {
         let mut typography = Typography::default();
-        if !self.font_face.trim().is_empty() {
+        // "" is a meaningful value now (Default/EPUB), not "missing":
+        // copy it verbatim. Only a whitespace-only hand edit means
+        // "unset", matching the pre-parity leniency.
+        if !self.font_face.trim().is_empty() || self.font_face.is_empty() {
             typography.font_face = self.font_face.clone();
         }
-        typography.font_size = self.font_size.clamp(14, 40);
+        typography.font_size = self.font_size.clamp(14, 48);
+        typography.font_weight = self.font_weight.clamp(100, 900);
         typography.line_spacing_pct = self.line_spacing_pct.clamp(80, 160);
+        typography.word_spacing_pct = self.word_spacing_pct.clamp(50, 200);
         typography.margin = self.margin.min(40);
-        typography.alignment = self.alignment.min(3);
+        typography.alignment = self.alignment.clamp(-1, 3) as i8;
+        typography.ignore_doc_margins = self.ignore_doc_margins;
+        // Legacy migration: a pre-parity file with hyphenation=true
+        // and no hyph_mode (serde default 0) upgrades to Dictionary.
+        typography.hyph_mode = if self.hyph_mode == 0 && self.hyphenation {
+            HyphMode::Dictionary
+        } else {
+            HyphMode::from_int(i32::from(self.hyph_mode))
+        };
+        typography.hyph_language_override = self
+            .hyph_language_override
+            .as_ref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         ConvertSettings {
             device: if self.device == "X3" {
                 Device::X3
@@ -143,6 +264,8 @@ impl Settings {
                 Quality::OneBit
             },
             typography,
+            orientation: self.orientation.min(3),
+            negative: self.negative,
             dither: self.dither,
             dither_strength: if self.dither_strength.is_finite() {
                 self.dither_strength.clamp(0.0, 1.0)
@@ -172,6 +295,99 @@ mod tests {
     fn unknown_fields_do_not_break_loading() {
         let s: Settings = serde_json::from_str(r#"{"dither": true, "future_field": 1}"#).unwrap();
         assert!(s.dither);
+    }
+
+    #[test]
+    fn old_format_file_loads_with_parity_defaults() {
+        // A pre-parity settings file (no new fields): alignment is a
+        // plain number, hyphenation is the legacy bool, and every
+        // parity field must fall back to its default. Margins stay
+        // forced (ignore_doc_margins default true) to preserve the
+        // behavior existing installs already had.
+        let s: Settings = serde_json::from_str(
+            r#"{"font_face":"Literata","font_size":20,"alignment":0,"hyphenation":true,"dither":true}"#,
+        )
+        .unwrap();
+        assert_eq!(s.alignment, 0);
+        assert_eq!(s.font_weight, 400);
+        assert_eq!(s.word_spacing_pct, 100);
+        assert!(s.ignore_doc_margins);
+        assert_eq!(s.orientation, 0);
+        assert!(!s.negative);
+        assert_eq!(s.hyph_language_override, None);
+        assert!(s.custom_fonts.is_empty());
+        let cs = s.to_convert_settings();
+        assert_eq!(cs.typography.font_size, 20);
+        // Legacy hyphenation=true migrates to Dictionary mode.
+        assert_eq!(cs.typography.hyph_mode, HyphMode::Dictionary);
+    }
+
+    #[test]
+    fn parity_fields_roundtrip_and_map() {
+        let mut s = Settings::default();
+        s.font_face = String::new();
+        s.font_weight = 700;
+        s.word_spacing_pct = 150;
+        s.alignment = -1;
+        s.ignore_doc_margins = false;
+        s.orientation = 2;
+        s.negative = true;
+        s.hyph_mode = 2;
+        s.hyph_language_override = Some("DE".to_string());
+        s.custom_fonts = vec![CustomFont {
+            display: "My Font".to_string(),
+            face: "My Font".to_string(),
+            file_name: "custom-my-font-00.ttf".to_string(),
+        }];
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        let cs = back.to_convert_settings();
+        assert_eq!(cs.typography.font_face, "");
+        assert_eq!(cs.typography.font_weight, 700);
+        assert_eq!(cs.typography.word_spacing_pct, 150);
+        assert_eq!(cs.typography.alignment, -1);
+        assert!(!cs.typography.ignore_doc_margins);
+        assert_eq!(cs.typography.hyph_mode, HyphMode::Algorithmic);
+        // Override is normalized to a lowercase code.
+        assert_eq!(
+            cs.typography.hyph_language_override,
+            Some("de".to_string())
+        );
+        assert_eq!(cs.orientation, 2);
+        assert!(cs.negative);
+    }
+
+    #[test]
+    fn custom_font_family_parsing_and_registration() {
+        // Family name parses from a real bundled TTF.
+        let bytes = std::fs::read("assets/fonts/Lora-Regular.ttf").unwrap();
+        assert_eq!(font_family_name(&bytes).as_deref(), Some("Lora"));
+        assert_eq!(font_family_name(b"not a font"), None);
+
+        // Registration copies the file under a content-derived name
+        // and is idempotent for identical bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let font_dir = dir.path().join("fonts");
+        let entry = register_custom_font(
+            std::path::Path::new("assets/fonts/Lora-Regular.ttf"),
+            &font_dir,
+        )
+        .unwrap();
+        assert_eq!(entry.face, "Lora");
+        assert_eq!(entry.display, "Lora");
+        assert!(font_dir.join(&entry.file_name).exists());
+        let again = register_custom_font(
+            std::path::Path::new("assets/fonts/Lora-Regular.ttf"),
+            &font_dir,
+        )
+        .unwrap();
+        assert_eq!(again, entry);
+
+        // A non-font file is rejected and copies nothing.
+        let bad = dir.path().join("bad.ttf");
+        std::fs::write(&bad, b"nope").unwrap();
+        assert!(register_custom_font(&bad, &font_dir).is_err());
     }
 
     #[test]

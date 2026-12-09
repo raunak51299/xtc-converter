@@ -82,6 +82,12 @@ pub struct ConvertSettings {
     pub device: Device,
     pub quality: Quality,
     pub typography: Typography,
+    /// Orientation index: 0=0°, 1=90°, 2=180°, 3=270°. 90/270 swap the
+    /// device dimensions (landscape pagination); 180 keeps portrait
+    /// dims and rotates each rendered buffer 180° in the worker.
+    pub orientation: u8,
+    /// Dark Mode (Negative): invert the grayscale buffer pre-encode.
+    pub negative: bool,
     pub dither: bool,
     pub dither_strength: f32,
     pub title_override: Option<String>,
@@ -94,11 +100,93 @@ impl Default for ConvertSettings {
             device: Device::X4,
             quality: Quality::OneBit,
             typography: Typography::default(),
+            orientation: 0,
+            negative: false,
             dither: false,
             dither_strength: 1.0,
             title_override: None,
             author_override: None,
         }
+    }
+}
+
+/// Effective page device for an orientation index (0..3): landscape
+/// orientations (90°/270°) swap width/height; portrait ones don't.
+pub fn effective_device(device: Device, orientation: u8) -> Device {
+    if orientation == 1 || orientation == 3 {
+        Device {
+            width: device.height,
+            height: device.width,
+            dpi: device.dpi,
+        }
+    } else {
+        device
+    }
+}
+
+/// Rotate a row-major grayscale buffer 180°. Pixel (x, y) maps to
+/// (w-1-x, h-1-y), whose row-major index is exactly the reversal of
+/// the whole buffer, so a plain reverse is the rotation.
+pub fn rotate_180(gray: &mut [u8]) {
+    gray.reverse();
+}
+
+/// Invert a grayscale buffer (255 - v) for Dark Mode (Negative).
+pub fn invert_gray(gray: &mut [u8]) {
+    for p in gray.iter_mut() {
+        *p = 255 - *p;
+    }
+}
+
+/// Auto hyphenation language for a book language tag: full tag first
+/// (`en-gb`), then primary subtag (`en-US` -> `en`), but only when a
+/// bundled pattern exists for it. `None` = no usable pattern.
+pub fn auto_hyph_language(book_language: &str) -> Option<String> {
+    let tag = book_language.trim().to_ascii_lowercase().replace('_', "-");
+    if tag.is_empty() {
+        return None;
+    }
+    if crate::assets::HYPH_LANGUAGES.contains(&tag.as_str()) {
+        return Some(tag);
+    }
+    let primary = tag.split('-').next().unwrap_or("").to_string();
+    if crate::assets::HYPH_LANGUAGES.contains(&primary.as_str()) {
+        Some(primary)
+    } else {
+        None
+    }
+}
+
+/// Resolve the effective hyphenation language into `typo` for a book
+/// whose language is `book_language`: an explicit override wins when
+/// it names a bundled pattern; otherwise Auto resolution applies.
+/// Dictionary mode with no resolvable language degrades to Off
+/// (never hyphenates with the wrong language's patterns).
+fn resolve_hyph_language(typo: &mut Typography, book_language: &str) {
+    use crate::engine::HyphMode;
+    if typo.hyph_mode == HyphMode::Off {
+        return;
+    }
+    let explicit = typo
+        .hyph_language_override
+        .as_ref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| crate::assets::HYPH_LANGUAGES.contains(&s.as_str()));
+    let effective = explicit.or_else(|| auto_hyph_language(book_language));
+    match typo.hyph_mode {
+        HyphMode::Dictionary => match effective {
+            Some(lang) => typo.hyph_language_override = Some(lang),
+            None => {
+                typo.hyph_mode = HyphMode::Off;
+                typo.hyph_language_override = None;
+            }
+        },
+        HyphMode::Algorithmic => {
+            // Carried as the main language for algorithm selection;
+            // the wrapper tolerates an empty value here.
+            typo.hyph_language_override = effective;
+        }
+        HyphMode::Off => {}
     }
 }
 
@@ -488,8 +576,14 @@ fn run_conversion(
         return;
     };
 
-    engine.set_device(settings.device);
-    engine.set_typography(&settings.typography);
+    let eff_device = effective_device(settings.device, settings.orientation);
+    engine.set_device(eff_device);
+    // Resolve the hyphenation language (Auto from the book) before
+    // applying typography; metadata is readable pre-pagination.
+    let mut typo = settings.typography.clone();
+    let book_language = engine.metadata().language;
+    resolve_hyph_language(&mut typo, &book_language);
+    engine.set_typography(&typo);
 
     // Paginate before reading the TOC so chapter start pages describe
     // the current layout; the event order is still Opened, Paginated.
@@ -537,8 +631,8 @@ fn run_conversion(
     );
     emit(ev_tx, Event::Paginated { page_count });
 
-    let width = settings.device.width;
-    let height = settings.device.height;
+    let width = eff_device.width;
+    let height = eff_device.height;
     let mut pages: Vec<Vec<u8>> = Vec::with_capacity(page_count);
 
     let levels: u8 = match settings.quality {
@@ -589,6 +683,13 @@ fn run_conversion(
             return;
         }
 
+        // Orientation 180°: rotate the rendered buffer (portrait
+        // dims unchanged). Done before dithering so the dither
+        // direction matches the displayed orientation.
+        if settings.orientation == 2 {
+            rotate_180(&mut gray);
+        }
+
         if settings.dither {
             let rects = engine.image_rects(index);
             if rects.is_empty() {
@@ -615,6 +716,13 @@ fn run_conversion(
         }
         // With dithering disabled the encoders below threshold the raw
         // gray values themselves, which is the same plain quantization.
+
+        // Dark Mode (Negative): invert the final gray buffer (after
+        // dither/quantize-equivalent steps, before encode). The
+        // preview decodes the encoded bytes, so it follows for free.
+        if settings.negative {
+            invert_gray(&mut gray);
+        }
 
         let data = match settings.quality {
             Quality::OneBit => xtc_core::encode::encode_xtg(width, height, &gray),
@@ -1164,6 +1272,106 @@ mod tests {
         };
         assert_eq!(field(0, 128), "Edited Title");
         assert_eq!(field(128, 64), "Edited Author");
+    }
+
+    /// Run the fixture once with `settings` applied before Open;
+    /// return page 0 decoded as (width, height, gray pixels).
+    fn run_first_page(settings: ConvertSettings) -> (usize, usize, Vec<u8>) {
+        let w = WorkerHandle::spawn();
+        w.send(Command::Apply(settings));
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let events = collect_until_done(&w, Duration::from_secs(60));
+        let first = page_datas(&events)
+            .first()
+            .expect("run must stream page 0")
+            .clone();
+        let img = crate::preview::page_bytes_to_color_image(&first).unwrap();
+        (
+            img.size[0],
+            img.size[1],
+            img.pixels.iter().map(|p| p.r()).collect(),
+        )
+    }
+
+    #[test]
+    fn rotate_180_matches_index_mapping() {
+        // 3x2 grid: rotation must map (x,y) -> (w-1-x, h-1-y).
+        let mut gray = vec![1u8, 2, 3, 4, 5, 6];
+        rotate_180(&mut gray);
+        assert_eq!(gray, vec![6, 5, 4, 3, 2, 1]);
+        let mut inv = vec![0u8, 255, 85];
+        invert_gray(&mut inv);
+        assert_eq!(inv, vec![255, 0, 170]);
+        // Effective devices: 90/270 swap, 0/180 don't.
+        assert_eq!((effective_device(Device::X4, 0).width, effective_device(Device::X4, 0).height), (480, 800));
+        assert_eq!((effective_device(Device::X4, 1).width, effective_device(Device::X4, 1).height), (800, 480));
+        assert_eq!((effective_device(Device::X4, 2).width, effective_device(Device::X4, 2).height), (480, 800));
+        assert_eq!((effective_device(Device::X4, 3).width, effective_device(Device::X4, 3).height), (800, 480));
+    }
+
+    #[test]
+    fn landscape_orientation_swaps_page_dims() {
+        let mut s = ConvertSettings::default();
+        s.orientation = 1;
+        let (w, h, _) = run_first_page(s);
+        assert_eq!((w, h), (800, 480), "90° must paginate at swapped X4 dims");
+    }
+
+    #[test]
+    fn orientation_180_equals_rotated_0_render() {
+        let (_, _, normal) = run_first_page(ConvertSettings::default());
+        let mut s = ConvertSettings::default();
+        s.orientation = 2;
+        let (w, h, rotated) = run_first_page(s);
+        assert_eq!((w, h), (480, 800));
+        let expected: Vec<u8> = normal.iter().rev().copied().collect();
+        assert_eq!(rotated, expected, "180° render must equal rotated 0° render");
+        assert_ne!(rotated, normal, "fixture page is not 180°-symmetric");
+    }
+
+    #[test]
+    fn negative_inverts_page_pixels() {
+        let (_, _, normal) = run_first_page(ConvertSettings::default());
+        let mut s = ConvertSettings::default();
+        s.negative = true;
+        let (_, _, inverted) = run_first_page(s);
+        let expected: Vec<u8> = normal.iter().map(|p| 255 - p).collect();
+        assert_eq!(inverted, expected, "negative page must decode inverted");
+    }
+
+    #[test]
+    fn hyph_auto_resolution_uses_full_tag_then_primary() {
+        assert_eq!(auto_hyph_language("en"), Some("en".into()));
+        assert_eq!(auto_hyph_language("en-GB"), Some("en-gb".into()));
+        assert_eq!(auto_hyph_language("en-US"), Some("en".into()));
+        assert_eq!(auto_hyph_language("de_DE"), Some("de".into()));
+        assert_eq!(auto_hyph_language("ja"), None);
+        assert_eq!(auto_hyph_language(""), None);
+
+        use crate::engine::HyphMode;
+        // Dictionary + Auto + unsupported book language -> Off.
+        let mut t = Typography {
+            hyph_mode: HyphMode::Dictionary,
+            ..Typography::default()
+        };
+        resolve_hyph_language(&mut t, "ja");
+        assert_eq!(t.hyph_mode, HyphMode::Off);
+        // Dictionary + Auto + supported -> resolved code.
+        let mut t = Typography {
+            hyph_mode: HyphMode::Dictionary,
+            ..Typography::default()
+        };
+        resolve_hyph_language(&mut t, "fr-FR");
+        assert_eq!(t.hyph_mode, HyphMode::Dictionary);
+        assert_eq!(t.hyph_language_override.as_deref(), Some("fr"));
+        // Explicit override wins over the book language.
+        let mut t = Typography {
+            hyph_mode: HyphMode::Dictionary,
+            hyph_language_override: Some("de".to_string()),
+            ..Typography::default()
+        };
+        resolve_hyph_language(&mut t, "fr");
+        assert_eq!(t.hyph_language_override.as_deref(), Some("de"));
     }
 
     #[test]

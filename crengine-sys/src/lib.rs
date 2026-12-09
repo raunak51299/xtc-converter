@@ -43,6 +43,10 @@ extern "C" {
         margin_right: c_int,
         alignment: c_int,
         hyph_language: *const c_char,
+        hyph_mode: c_int,
+        font_weight: c_int,
+        word_spacing_pct: c_int,
+        ignore_doc_margins: c_int,
     );
     /// Returns 0 on success.
     pub fn xtc_book_paginate(book: *mut XtcBook) -> c_int;

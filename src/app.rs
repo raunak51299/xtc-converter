@@ -30,9 +30,9 @@
 //! - `Export` is terminal via `Exported`/`Error` with no following
 //!   `Done`; `Done` only ends Open/Apply runs.
 
-use crate::engine::{BookMetadata, Device};
+use crate::engine::{BookMetadata, Device, HyphMode};
 use crate::preview::page_bytes_to_color_image;
-use crate::settings::Settings;
+use crate::settings::{CustomFont, Settings};
 use crate::worker::{Command, ConvertSettings, Event, Quality, TocChapter, WorkerHandle};
 use eframe::egui;
 use std::time::{Duration, Instant};
@@ -41,14 +41,48 @@ use std::time::{Duration, Instant};
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Font choices shown in the settings panel: (display, family name).
-const FONTS: [(&str, &str); 3] = [
+/// First entry is "Default (EPUB)" (empty face = don't force a font);
+/// the rest are the bundled families (family names as registered by
+/// crengine from the TTF name tables — verified by the
+/// `bundled_font_faces...` test). User custom fonts are appended at
+/// runtime from `App::custom_fonts`.
+const FONTS: [(&str, &str); 10] = [
+    ("Default (EPUB)", ""),
     ("Literata", "Literata"),
     ("EB Garamond", "EB Garamond"),
     ("Crimson Pro", "Crimson Pro"),
+    ("Noto Serif", "Noto Serif"),
+    ("Noto Sans", "Noto Sans"),
+    ("Source Serif 4", "Source Serif 4"),
+    ("Lora", "Lora"),
+    ("Open Sans", "Open Sans"),
+    ("Merriweather", "Merriweather"),
 ];
 
 /// Alignment choices: (display, engine value; see `engine::Typography`).
-const ALIGNMENTS: [(&str, u8); 4] = [("Left", 0), ("Center", 1), ("Right", 2), ("Justify", 3)];
+/// -1 = Default (don't force alignment).
+const ALIGNMENTS: [(&str, i8); 5] = [
+    ("Default", -1),
+    ("Left", 0),
+    ("Center", 1),
+    ("Right", 2),
+    ("Justify", 3),
+];
+
+/// Orientation choices: (display, `ConvertSettings::orientation` index).
+const ORIENTATIONS: [(&str, u8); 4] = [
+    ("Portrait (0°)", 0),
+    ("Landscape (90°)", 1),
+    ("Portrait (180°)", 2),
+    ("Landscape (270°)", 3),
+];
+
+/// Hyphenation mode choices: (display, engine mode).
+const HYPH_MODES: [(&str, HyphMode); 3] = [
+    ("Off", HyphMode::Off),
+    ("Dictionary", HyphMode::Dictionary),
+    ("Algorithmic", HyphMode::Algorithmic),
+];
 
 pub struct App {
     worker: WorkerHandle,
@@ -85,7 +119,9 @@ pub struct App {
     /// which can disagree while a rerun is debouncing or after one
     /// is cancelled.
     completed_quality: Option<Quality>,
-    hyphenation: bool,
+    /// User-uploaded custom fonts (persisted in settings; files live
+    /// in the assets font cache dir).
+    custom_fonts: Vec<CustomFont>,
     compress: bool,
     preview_texture: Option<egui::TextureHandle>,
     /// (page index, pages version) the current texture was uploaded for.
@@ -141,12 +177,9 @@ impl App {
         // stores them): otherwise a later `Open` would convert with
         // the worker defaults while the panel shows the loaded ones.
         let persisted = Settings::load();
-        let mut settings = persisted.to_convert_settings();
-        if persisted.hyphenation {
-            // No book metadata yet to pick a language from; the
-            // panel-driven `Apply`s use the book's language.
-            settings.typography.hyph_language = Some("en".to_string());
-        }
+        let settings = persisted.to_convert_settings();
+        // Hyphenation Auto resolution happens in the worker (it knows
+        // the opened book's language); nothing to seed here.
         let window_size = [persisted.window_width, persisted.window_height];
         let worker = WorkerHandle::spawn();
         // Seed-only Apply (no book open: the worker stores it and
@@ -169,7 +202,7 @@ impl App {
             title_buffer: String::new(),
             author_buffer: String::new(),
             completed_quality: None,
-            hyphenation: persisted.hyphenation,
+            custom_fonts: persisted.custom_fonts.clone(),
             compress: persisted.compress,
             preview_texture: None,
             texture_page: None,
@@ -290,15 +323,25 @@ impl App {
             },
             font_face: self.settings.typography.font_face.clone(),
             font_size: self.settings.typography.font_size,
+            font_weight: self.settings.typography.font_weight,
             line_spacing_pct: self.settings.typography.line_spacing_pct,
+            word_spacing_pct: self.settings.typography.word_spacing_pct,
             margin: self.settings.typography.margin,
-            alignment: self.settings.typography.alignment,
-            hyphenation: self.hyphenation,
+            alignment: i16::from(self.settings.typography.alignment),
+            ignore_doc_margins: self.settings.typography.ignore_doc_margins,
+            orientation: self.settings.orientation,
+            // Legacy bool kept in sync with the mode for downgrade
+            // safety (see settings.rs migration note).
+            hyphenation: self.settings.typography.hyph_mode != HyphMode::Off,
+            hyph_mode: self.settings.typography.hyph_mode as u8,
+            hyph_language_override: self.settings.typography.hyph_language_override.clone(),
+            negative: self.settings.negative,
             dither: self.settings.dither,
             dither_strength: self.settings.dither_strength,
             compress: self.compress,
             window_width: self.window_size[0],
             window_height: self.window_size[1],
+            custom_fonts: self.custom_fonts.clone(),
         }
     }
 
@@ -325,7 +368,8 @@ impl App {
     fn reset_settings(&mut self, ctx: &egui::Context) {
         let defaults = Settings::default();
         self.settings = defaults.to_convert_settings();
-        self.hyphenation = defaults.hyphenation;
+        // Custom fonts are the user's library, not a preference:
+        // resetting settings keeps them registered.
         self.compress = defaults.compress;
         self.window_size = [defaults.window_width, defaults.window_height];
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
@@ -336,26 +380,47 @@ impl App {
     }
 
     /// Settings as sent to the worker: the panel state plus the
-    /// title/author buffers and hyphenation derived from the book.
+    /// title/author buffers. Hyphenation Auto language resolution is
+    /// the worker's job (it reads the book language at run time).
     fn build_settings(&self) -> ConvertSettings {
         let mut settings = self.settings.clone();
         settings.title_override = nonempty(self.title_buffer.clone());
         settings.author_override = nonempty(self.author_buffer.clone());
-        settings.typography.hyph_language = if self.hyphenation {
-            self.book_language()
-        } else {
-            None
-        };
         settings
     }
 
-    fn book_language(&self) -> Option<String> {
-        let lang = self
-            .metadata
-            .as_ref()
-            .map(|m| m.language.as_str())
-            .unwrap_or("");
-        hyph_language_for(lang)
+    /// "Custom Font…" button: pick a .ttf/.otf, parse its family,
+    /// copy it into the assets font cache, remember it in the
+    /// persisted custom-font list, and select it. The C++ wrapper
+    /// re-scans the font dir on the next set_typography, so the font
+    /// is usable in the current session; registration failures
+    /// (unparseable file / no family name) are shown, not hidden.
+    fn pick_custom_font(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Font file", &["ttf", "otf", "ttc"])
+            .pick_file()
+        else {
+            return;
+        };
+        let result = crate::assets::Assets::prepare()
+            .and_then(|assets| {
+                crate::settings::register_custom_font(&path, &assets.font_dir)
+                    .map_err(anyhow::Error::from)
+            });
+        match result {
+            Ok(entry) => {
+                if !self.custom_fonts.iter().any(|f| f.face == entry.face) {
+                    self.custom_fonts.push(entry.clone());
+                }
+                self.settings.typography.font_face = entry.face.clone();
+                self.error = None;
+                self.status = Some(format!("Custom font added: {}", entry.display));
+                self.mark_dirty();
+            }
+            Err(e) => {
+                self.error = Some(format!("Custom font failed: {e:#}"));
+            }
+        }
     }
 
     fn handle_events(&mut self) {
@@ -767,14 +832,30 @@ impl App {
                     ui.heading("Settings");
                     ui.separator();
 
-                    // Font family.
+                    // ---- Font group ----
+                    ui.label(egui::RichText::new("Font").strong());
+
+                    // Font family: bundled list (Default first) plus
+                    // any user custom fonts.
                     let before = self.settings.typography.font_face.clone();
                     let shown = FONTS
                         .iter()
                         .find(|(_, v)| *v == before)
                         .map(|(d, _)| *d)
-                        .unwrap_or("Custom");
-                    egui::ComboBox::from_label("Font")
+                        .or_else(|| {
+                            self.custom_fonts
+                                .iter()
+                                .find(|f| f.face == before)
+                                .map(|f| f.display.as_str())
+                        })
+                        .unwrap_or("Custom")
+                        .to_string();
+                    let custom_faces: Vec<(String, String)> = self
+                        .custom_fonts
+                        .iter()
+                        .map(|f| (f.display.clone(), f.face.clone()))
+                        .collect();
+                    egui::ComboBox::from_label("Font face")
                         .selected_text(shown)
                         .show_ui(ui, |ui| {
                             for (display, value) in FONTS {
@@ -784,18 +865,40 @@ impl App {
                                     display,
                                 );
                             }
+                            for (display, face) in &custom_faces {
+                                ui.selectable_value(
+                                    &mut self.settings.typography.font_face,
+                                    face.clone(),
+                                    format!("{display} (custom)"),
+                                );
+                            }
                         });
                     if self.settings.typography.font_face != before {
                         self.mark_dirty();
                     }
 
-                    // Font size 14..40.
+                    if ui.button("Custom Font…").clicked() {
+                        self.pick_custom_font();
+                    }
+
+                    // Font size 14..48.
                     let mut size = f32::from(self.settings.typography.font_size);
                     if ui
-                        .add(egui::Slider::new(&mut size, 14.0..=40.0).text("Font size"))
+                        .add(egui::Slider::new(&mut size, 14.0..=48.0).text("Font size"))
                         .changed()
                     {
                         self.settings.typography.font_size = size.round() as u16;
+                        self.mark_dirty();
+                    }
+
+                    // Font weight 100..900 step 100.
+                    let mut weight = f32::from(self.settings.typography.font_weight);
+                    if ui
+                        .add(egui::Slider::new(&mut weight, 100.0..=900.0).text("Weight"))
+                        .changed()
+                    {
+                        let stepped = (weight / 100.0).round() * 100.0;
+                        self.settings.typography.font_weight = stepped as u16;
                         self.mark_dirty();
                     }
 
@@ -813,17 +916,26 @@ impl App {
                         self.mark_dirty();
                     }
 
-                    // Margin 0..40.
-                    let mut margin = f32::from(self.settings.typography.margin);
+                    // Word spacing 50..200 %.
+                    let mut wspacing = f32::from(self.settings.typography.word_spacing_pct);
                     if ui
-                        .add(egui::Slider::new(&mut margin, 0.0..=40.0).text("Margin"))
+                        .add(
+                            egui::Slider::new(&mut wspacing, 50.0..=200.0)
+                                .text("Word spacing")
+                                .suffix("%"),
+                        )
                         .changed()
                     {
-                        self.settings.typography.margin = margin.round() as u16;
+                        self.settings.typography.word_spacing_pct = wspacing.round() as u16;
                         self.mark_dirty();
                     }
 
-                    // Alignment.
+                    ui.separator();
+
+                    // ---- Layout group ----
+                    ui.label(egui::RichText::new("Layout").strong());
+
+                    // Alignment (Default = don't force).
                     let before = self.settings.typography.alignment;
                     let shown = ALIGNMENTS
                         .iter()
@@ -845,12 +957,112 @@ impl App {
                         self.mark_dirty();
                     }
 
-                    // Hyphenation.
-                    if ui.checkbox(&mut self.hyphenation, "Hyphenation").changed() {
+                    // Ignore document margins: when off, the margin
+                    // slider has no effect (view/document margins rule).
+                    if ui
+                        .checkbox(
+                            &mut self.settings.typography.ignore_doc_margins,
+                            "Ignore document margins",
+                        )
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
+
+                    // Margin 0..40 (only applied when ignoring doc margins).
+                    let mut margin = f32::from(self.settings.typography.margin);
+                    if ui
+                        .add_enabled(
+                            self.settings.typography.ignore_doc_margins,
+                            egui::Slider::new(&mut margin, 0.0..=40.0).text("Margin"),
+                        )
+                        .changed()
+                    {
+                        self.settings.typography.margin = margin.round() as u16;
+                        self.mark_dirty();
+                    }
+
+                    // Orientation.
+                    let before = self.settings.orientation;
+                    let shown = ORIENTATIONS
+                        .iter()
+                        .find(|(_, v)| *v == before)
+                        .map(|(d, _)| *d)
+                        .unwrap_or("Portrait (0°)");
+                    egui::ComboBox::from_label("Orientation")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (display, value) in ORIENTATIONS {
+                                ui.selectable_value(
+                                    &mut self.settings.orientation,
+                                    value,
+                                    display,
+                                );
+                            }
+                        });
+                    if self.settings.orientation != before {
                         self.mark_dirty();
                     }
 
                     ui.separator();
+
+                    // ---- Hyphenation group ----
+                    ui.label(egui::RichText::new("Hyphenation").strong());
+
+                    let before = self.settings.typography.hyph_mode;
+                    let shown = HYPH_MODES
+                        .iter()
+                        .find(|(_, v)| *v == before)
+                        .map(|(d, _)| *d)
+                        .unwrap_or("Off");
+                    egui::ComboBox::from_label("Mode")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (display, value) in HYPH_MODES {
+                                ui.selectable_value(
+                                    &mut self.settings.typography.hyph_mode,
+                                    value,
+                                    display,
+                                );
+                            }
+                        });
+                    if self.settings.typography.hyph_mode != before {
+                        self.mark_dirty();
+                    }
+
+                    // Language: Auto (from EPUB) or a bundled pattern.
+                    let dict_active =
+                        self.settings.typography.hyph_mode == HyphMode::Dictionary;
+                    let before_lang = self.settings.typography.hyph_language_override.clone();
+                    let shown_lang = before_lang
+                        .clone()
+                        .unwrap_or_else(|| "Auto (from EPUB)".to_string());
+                    ui.add_enabled_ui(dict_active, |ui| {
+                        egui::ComboBox::from_label("Language")
+                            .selected_text(shown_lang)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.typography.hyph_language_override,
+                                    None,
+                                    "Auto (from EPUB)",
+                                );
+                                for code in crate::assets::HYPH_LANGUAGES {
+                                    ui.selectable_value(
+                                        &mut self.settings.typography.hyph_language_override,
+                                        Some(code.to_string()),
+                                        *code,
+                                    );
+                                }
+                            });
+                    });
+                    if self.settings.typography.hyph_language_override != before_lang {
+                        self.mark_dirty();
+                    }
+
+                    ui.separator();
+
+                    // ---- Output group ----
+                    ui.label(egui::RichText::new("Output").strong());
 
                     // Dithering + strength 0..100 %. Honest label
                     // (final review M3): image rects are not reported
@@ -879,11 +1091,20 @@ impl App {
                         self.mark_dirty();
                     }
 
-                    ui.separator();
+                    // Dark Mode (Negative): post-render pixel invert
+                    // in the worker. Marked dirty like typography so
+                    // preview + export stay in sync (a rerun re-encodes
+                    // every page; no repagination semantics change).
+                    if ui
+                        .checkbox(&mut self.settings.negative, "Dark Mode (Negative)")
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
 
-                    // Export-only options (no rerun needed): handled at
-                    // export time, so they deliberately do not mark dirty
-                    // (but they are persisted like everything else).
+                    // Export-only option (no rerun needed): handled at
+                    // export time, so it deliberately does not mark dirty
+                    // (but it is persisted like everything else).
                     if ui.checkbox(&mut self.compress, "Compress (XTCZ)").changed() {
                         self.mark_persist_dirty();
                     }
@@ -1183,26 +1404,6 @@ fn export_default_path(
     completed_quality.map(|quality| crate::export::export_path_for(title, quality, compressed))
 }
 
-/// Hyphenation language for a book metadata language tag (final
-/// review M6): match on the *primary subtag* (before `-`/`_`,
-/// case-insensitive), so regional tags like `de-DE`/`en_US` resolve
-/// like their base languages. An unsupported primary subtag yields
-/// `None` — hyphenation off — rather than silently hyphenating with
-/// the wrong language's patterns.
-fn hyph_language_for(book_language: &str) -> Option<String> {
-    let primary = book_language
-        .trim()
-        .to_ascii_lowercase()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_string();
-    match primary.as_str() {
-        "en" | "de" | "fr" | "es" => Some(primary),
-        _ => None,
-    }
-}
-
 /// Parse a 1-based numeric page jump (final review M5): returns the
 /// 0-based page index clamped to `page_count`, or `None` for
 /// unparsable/zero input or when there are no pages.
@@ -1256,10 +1457,16 @@ mod tests {
         app.settings.quality = Quality::TwoBit;
         app.settings.typography.font_face = "Crimson Pro".to_string();
         app.settings.typography.font_size = 24;
+        app.settings.typography.font_weight = 700;
         app.settings.typography.line_spacing_pct = 140;
+        app.settings.typography.word_spacing_pct = 150;
         app.settings.typography.margin = 20;
-        app.settings.typography.alignment = 0;
-        app.hyphenation = true;
+        app.settings.typography.alignment = -1;
+        app.settings.typography.ignore_doc_margins = false;
+        app.settings.orientation = 1;
+        app.settings.typography.hyph_mode = HyphMode::Dictionary;
+        app.settings.typography.hyph_language_override = Some("de".to_string());
+        app.settings.negative = true;
         app.settings.dither = true;
         app.settings.dither_strength = 0.25;
         app.compress = true;
@@ -1270,10 +1477,17 @@ mod tests {
         assert_eq!(s.quality, "two_bit");
         assert_eq!(s.font_face, "Crimson Pro");
         assert_eq!(s.font_size, 24);
+        assert_eq!(s.font_weight, 700);
         assert_eq!(s.line_spacing_pct, 140);
+        assert_eq!(s.word_spacing_pct, 150);
         assert_eq!(s.margin, 20);
-        assert_eq!(s.alignment, 0);
-        assert!(s.hyphenation);
+        assert_eq!(s.alignment, -1);
+        assert!(!s.ignore_doc_margins);
+        assert_eq!(s.orientation, 1);
+        assert!(s.hyphenation); // legacy bool syncs with Dictionary mode
+        assert_eq!(s.hyph_mode, 1);
+        assert_eq!(s.hyph_language_override.as_deref(), Some("de"));
+        assert!(s.negative);
         assert!(s.dither);
         assert_eq!(s.dither_strength, 0.25);
         assert!(s.compress);
@@ -1285,6 +1499,9 @@ mod tests {
         assert_eq!(back.device, Device::X3);
         assert_eq!(back.quality, Quality::TwoBit);
         assert_eq!(back.typography.font_size, 24);
+        assert_eq!(back.typography.font_weight, 700);
+        assert_eq!(back.orientation, 1);
+        assert!(back.negative);
     }
 
     #[test]
@@ -1387,21 +1604,40 @@ mod tests {
     }
 
     #[test]
-    fn hyphenation_language_matches_primary_subtag() {
-        // Final review M6: regional tags resolve by primary subtag;
-        // unsupported primaries mean no hyphenation (None), not en.
-        let some = |s: &str| Some(s.to_string());
-        assert_eq!(hyph_language_for("en"), some("en"));
-        assert_eq!(hyph_language_for("en-US"), some("en"));
-        assert_eq!(hyph_language_for("en_US"), some("en"));
-        assert_eq!(hyph_language_for("de-DE"), some("de"));
-        assert_eq!(hyph_language_for("DE_ch"), some("de"));
-        assert_eq!(hyph_language_for(" fr "), some("fr"));
-        assert_eq!(hyph_language_for("es-ES"), some("es"));
-        assert_eq!(hyph_language_for("ja"), None);
-        assert_eq!(hyph_language_for("ja-JP"), None);
-        assert_eq!(hyph_language_for(""), None);
-        assert_eq!(hyph_language_for("  "), None);
+    fn bundled_font_faces_resolve_and_differ_from_default() {
+        // Every bundled family in FONTS must actually resolve in
+        // crengine (its render differs from both the Default render
+        // and an unknown-face fallback render). This is what pins
+        // the Merriweather face name ("Merriweather" vs the legacy
+        // "Merriweather Light" in its name table).
+        use crate::assets::Assets;
+        use crate::engine::{Engine, Typography};
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(std::path::Path::new("tests/fixtures/mini.epub"), &assets)
+            .unwrap();
+        e.set_device(Device::X4);
+        let render = |e: &mut Engine, face: &str| -> Vec<u8> {
+            let mut t = Typography::default();
+            t.font_face = face.to_string();
+            e.set_typography(&t);
+            e.paginate().unwrap();
+            e.render_page(0).unwrap().unwrap().to_vec()
+        };
+        let default = render(&mut e, "");
+        // An unknown face falls back to exactly the Default render
+        // (verified empirically), so equality with `bogus` is the
+        // "did not resolve" signal for each bundled family.
+        let bogus = render(&mut e, "No Such Font XYZ");
+        for (display, value) in FONTS.iter().skip(1) {
+            let r = render(&mut e, value);
+            assert_ne!(r, default, "{display} ({value}) must differ from Default");
+            assert_ne!(
+                r, bogus,
+                "{display} ({value}) must resolve, not fall back like an unknown face"
+            );
+        }
+        // Returning to Default after the tour reproduces it exactly.
+        assert_eq!(render(&mut e, ""), default);
     }
 
     #[test]

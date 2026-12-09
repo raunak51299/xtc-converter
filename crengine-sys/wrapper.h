@@ -13,14 +13,22 @@ typedef struct { int x, y, w, h; } XtcRect;
 XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* hyph_dir);
 void     xtc_book_close(XtcBook* book);
 void     xtc_book_set_screen(XtcBook* book, int width, int height, int dpi);
-/* alignment: 0=left, 1=center, 2=right, 3=justify. font_face may be
- * NULL or "" (unchanged). hyph_language: NULL = unchanged, "" =
- * hyphenation DISABLED, non-empty = enabled for that language.
- * Numeric fields <= 0 are left unchanged. */
+/* alignment: -1 = RESET to the view's initial default alignment
+ * macro, 0=left, 1=center, 2=right, 3=justify, other = unchanged.
+ * font_face: NULL = unchanged, "" = RESET to the view's initial
+ * default face (captured at open), non-empty = force that face.
+ * hyph_mode: 0=off, 1=dictionary (hyph_language names it), 2=
+ * algorithmic; any other value falls back to legacy hyph_language
+ * semantics (NULL = unchanged, "" = disabled, non-empty = dict).
+ * font_weight <= 0 or word_spacing_pct <= 0: left unchanged.
+ * ignore_doc_margins != 0: force the margin_* values (>= 0 each);
+ * == 0: RESET all page margins to the values captured at open. */
 void     xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size,
                                  int line_spacing_pct, int margin_top, int margin_bottom,
                                  int margin_left, int margin_right, int alignment,
-                                 const char* hyph_language);
+                                 const char* hyph_language, int hyph_mode,
+                                 int font_weight, int word_spacing_pct,
+                                 int ignore_doc_margins);
 int      xtc_book_paginate(XtcBook* book);      /* 0 = ok */
 int      xtc_book_page_count(XtcBook* book);
 /* Renders page_index to an 8-bit grayscale buffer (0=black, 255=white),

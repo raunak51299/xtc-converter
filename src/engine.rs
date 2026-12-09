@@ -46,15 +46,50 @@ impl Device {
     };
 }
 
-/// Rendering typography. `alignment`: 0=left, 1=center, 2=right, 3=justify.
+/// Hyphenation mode (rho.sh parity). `Off` must really disable
+/// hyphenation even on an engine where a mode was previously on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyphMode {
+    #[default]
+    Off = 0,
+    Dictionary = 1,
+    Algorithmic = 2,
+}
+
+impl HyphMode {
+    pub fn from_int(v: i32) -> HyphMode {
+        match v {
+            1 => HyphMode::Dictionary,
+            2 => HyphMode::Algorithmic,
+            _ => HyphMode::Off,
+        }
+    }
+}
+
+/// Rendering typography. `alignment`: -1=Default (don't force),
+/// 0=left, 1=center, 2=right, 3=justify. `font_face`: "" = Default
+/// (EPUB) (don't force a face). Every field is applied absolutely on
+/// each `set_typography` call, including the Default/reset values,
+/// so toggling back and forth on one engine is exact.
 #[derive(Debug, Clone)]
 pub struct Typography {
     pub font_face: String,
     pub font_size: u16,
     pub line_spacing_pct: u16,
     pub margin: u16,
-    pub alignment: u8,
-    pub hyph_language: Option<String>,
+    pub alignment: i8,
+    /// 100..=900 (400 = regular).
+    pub font_weight: u16,
+    /// Space width scale percent (100 = normal).
+    pub word_spacing_pct: u16,
+    /// True: force `margin` on all sides. False: don't force page
+    /// margins (the view's initial/document margins rule).
+    pub ignore_doc_margins: bool,
+    pub hyph_mode: HyphMode,
+    /// Effective dictionary language when `hyph_mode == Dictionary`
+    /// (the worker resolves `None`/Auto from the book language before
+    /// calling `set_typography`; `None` here means no language).
+    pub hyph_language_override: Option<String>,
 }
 
 impl Default for Typography {
@@ -65,7 +100,13 @@ impl Default for Typography {
             line_spacing_pct: 120,
             margin: 12,
             alignment: 3,
-            hyph_language: None,
+            font_weight: 400,
+            word_spacing_pct: 100,
+            // Preserve the pre-parity behavior (margins always forced)
+            // for existing users; see settings.rs.
+            ignore_doc_margins: true,
+            hyph_mode: HyphMode::Off,
+            hyph_language_override: None,
         }
     }
 }
@@ -105,9 +146,67 @@ impl From<XtcRect> for Rect {
     }
 }
 
+/// Test-only serialization token (see `Engine`): crengine keeps
+/// process-global state (base font weight, TextLangMan hyphenation,
+/// render DPI), so engine-rendering tests running in parallel can
+/// clobber each other's renders. Under `cfg(test)` every `Engine`
+/// holds this counting lock for its lifetime; re-entrant per thread
+/// so one test/worker thread may hold several engines at once
+/// (e.g. a superseded `Open` replacing its book), while different
+/// threads exclude each other until the last engine drops.
+#[cfg(test)]
+struct EngineTestGuard;
+
+#[cfg(test)]
+static ENGINE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static ENGINE_TEST_HOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENGINE_TEST_GUARD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl EngineTestGuard {
+    fn acquire() -> EngineTestGuard {
+        ENGINE_TEST_HOLD.with(|h| {
+            if h.get() > 0 {
+                h.set(h.get() + 1);
+            } else {
+                let guard = ENGINE_TEST_MUTEX
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                ENGINE_TEST_GUARD.with(|g| *g.borrow_mut() = Some(guard));
+                h.set(1);
+            }
+        });
+        EngineTestGuard
+    }
+}
+
+#[cfg(test)]
+impl Drop for EngineTestGuard {
+    fn drop(&mut self) {
+        let _ = std::panic::catch_unwind(|| {
+            ENGINE_TEST_HOLD.with(|h| {
+                let n = h.get().saturating_sub(1);
+                h.set(n);
+                if n == 0 {
+                    ENGINE_TEST_GUARD.with(|g| {
+                        let _ = g.borrow_mut().take();
+                    });
+                }
+            });
+        });
+    }
+}
+
 /// An opened EPUB, backed by `crengine`.
 pub struct Engine {
     book: *mut XtcBook,
+    #[cfg(test)]
+    _test_guard: EngineTestGuard,
 }
 
 // The C++ wrapper serializes all crengine entry points on one mutex, and
@@ -124,11 +223,19 @@ impl Engine {
         let epub_c = c_string_path(epub)?;
         let font_c = c_string_path(&assets.font_dir)?;
         let hyph_c = c_string_path(&assets.hyph_dir)?;
+        // Acquired before open: the guard must cover the engine's
+        // whole lifetime, including view creation.
+        #[cfg(test)]
+        let _test_guard = EngineTestGuard::acquire();
         let book = unsafe { xtc_book_open(epub_c.as_ptr(), font_c.as_ptr(), hyph_c.as_ptr()) };
         if book.is_null() {
             anyhow::bail!("failed to open EPUB: {}", epub.display());
         }
-        Ok(Engine { book })
+        Ok(Engine {
+            book,
+            #[cfg(test)]
+            _test_guard,
+        })
     }
 
     /// Resize the rendering surface to `device`.
@@ -143,16 +250,20 @@ impl Engine {
         }
     }
 
-    /// Apply typography settings. `hyph_language: None` is sent as ""
-    /// to the C++ wrapper, which treats "" as an explicit *disable*
-    /// (clears hyphenation; see `wrapper.cpp`), so unchecking
-    /// hyphenation really turns it off even on an engine where it was
-    /// previously on. A `font_face`/`hyph_language` containing an
-    /// interior NUL falls back the same way ("" = font face unchanged,
-    /// hyphenation off) because this method cannot return an error.
+    /// Apply typography settings. Every value is sent absolutely:
+    /// `font_face: ""` resets to the view's initial default face and
+    /// `alignment: -1` resets the default alignment macro (both are
+    /// captured by the C++ wrapper at open; see `wrapper.cpp`), so
+    /// forcing then returning to Default on this same engine exactly
+    /// reproduces a fresh engine's Default render. Hyphenation mode
+    /// is always explicit (0=off, 1=dictionary, 2=algorithmic), with
+    /// the force-algorithmic flag set explicitly each call so modes
+    /// never stick. A `font_face`/language containing an interior
+    /// NUL falls back to "" (Default / no language) because this
+    /// method cannot return an error.
     pub fn set_typography(&mut self, t: &Typography) {
         let face = CString::new(t.font_face.as_str()).unwrap_or_default();
-        let hyph = match &t.hyph_language {
+        let hyph = match &t.hyph_language_override {
             Some(lang) => CString::new(lang.as_str()).unwrap_or_default(),
             None => CString::new("").unwrap(),
         };
@@ -169,6 +280,10 @@ impl Engine {
                 margin,
                 i32::from(t.alignment),
                 hyph.as_ptr(),
+                t.hyph_mode as i32,
+                i32::from(t.font_weight),
+                i32::from(t.word_spacing_pct),
+                if t.ignore_doc_margins { 1 } else { 0 },
             );
         }
     }
@@ -383,21 +498,235 @@ mod tests {
             e.render_page(0).unwrap().unwrap().to_vec()
         };
 
-        typo.hyph_language = Some("en".to_string());
+        typo.hyph_mode = HyphMode::Dictionary;
+        typo.hyph_language_override = Some("en".to_string());
         let on = render0(&mut e, &typo);
-        typo.hyph_language = None;
+        typo.hyph_mode = HyphMode::Off;
         let off = render0(&mut e, &typo);
         assert_ne!(
             on, off,
             "hyphenation OFF after ON (same engine) must change the rendering"
         );
 
-        typo.hyph_language = Some("en".to_string());
+        typo.hyph_mode = HyphMode::Dictionary;
         let on_again = render0(&mut e, &typo);
         assert_eq!(
             on, on_again,
             "re-enabling hyphenation must reproduce the ON render exactly"
         );
+    }
+
+    #[test]
+    fn font_face_default_after_forced_changes_rendering() {
+        // Parity RED: font_face="" ("Default (EPUB)") after a forced
+        // face on the SAME engine must change the render back, and
+        // must reproduce a fresh engine's default render exactly.
+        let assets = Assets::prepare().unwrap();
+        let render = |e: &mut Engine, face: &str| -> Vec<u8> {
+            let mut t = Typography::default();
+            t.font_face = face.to_string();
+            e.set_typography(&t);
+            e.paginate().unwrap();
+            e.render_page(0).unwrap().unwrap().to_vec()
+        };
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device::X4);
+        let forced = render(&mut e, "Literata");
+        let defaulted = render(&mut e, "");
+        assert_ne!(
+            forced, defaulted,
+            "Default (EPUB) after forced Literata (same engine) must differ"
+        );
+        let mut fresh = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        fresh.set_device(Device::X4);
+        let fresh_default = render(&mut fresh, "");
+        assert_eq!(
+            defaulted, fresh_default,
+            "reset to Default must reproduce the fresh-engine default render"
+        );
+    }
+
+    /// Render page 0 with `t` (after paginate) on `e`, copying bytes.
+    fn render_with(e: &mut Engine, t: &Typography) -> Vec<u8> {
+        e.set_typography(t);
+        e.paginate().unwrap();
+        e.render_page(0).unwrap().unwrap().to_vec()
+    }
+
+    fn open_engine(width: u16) -> (Engine, Assets) {
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device {
+            width,
+            height: 800,
+            dpi: 220,
+        });
+        (e, assets)
+    }
+
+    #[test]
+    fn alignment_default_after_forced_changes_rendering() {
+        // Both directions on one engine: forced Left must differ from
+        // Default (-1), and returning to Default must reproduce a
+        // fresh engine's Default render exactly (macro reset works).
+        let (mut e, _a) = open_engine(480);
+        let mut t = Typography::default();
+        t.font_size = 20;
+        t.alignment = -1;
+        let defaulted = render_with(&mut e, &t);
+        t.alignment = 0;
+        let left = render_with(&mut e, &t);
+        assert_ne!(left, defaulted, "forced Left must differ from Default");
+        t.alignment = -1;
+        let back = render_with(&mut e, &t);
+        assert_eq!(back, defaulted, "Default after Left must reset exactly");
+        let (mut fresh, _a2) = open_engine(480);
+        let mut tf = Typography::default();
+        tf.font_size = 20;
+        tf.alignment = -1;
+        assert_eq!(
+            render_with(&mut fresh, &tf),
+            defaulted,
+            "fresh Default render must match the reset render"
+        );
+    }
+
+    #[test]
+    fn ignore_doc_margins_both_directions() {
+        // ON (force 40px) vs OFF (don't force): must differ both ways
+        // on one engine, and OFF-after-ON must equal a fresh OFF render.
+        let (mut e, _a) = open_engine(480);
+        let mut t = Typography::default();
+        t.ignore_doc_margins = false;
+        t.margin = 40;
+        let off = render_with(&mut e, &t);
+        t.ignore_doc_margins = true;
+        let on = render_with(&mut e, &t);
+        assert_ne!(on, off, "forced margins must differ from unforced");
+        t.ignore_doc_margins = false;
+        let back = render_with(&mut e, &t);
+        assert_eq!(back, off, "unforced after forced must reset exactly");
+    }
+
+    #[test]
+    fn word_spacing_100_vs_200_differs_and_resets() {
+        let (mut e, _a) = open_engine(480);
+        let mut t = Typography::default();
+        t.word_spacing_pct = 100;
+        let normal = render_with(&mut e, &t);
+        t.word_spacing_pct = 200;
+        let wide = render_with(&mut e, &t);
+        assert_ne!(wide, normal, "200% word spacing must change rendering");
+        t.word_spacing_pct = 100;
+        assert_eq!(render_with(&mut e, &t), normal, "100% must reset exactly");
+    }
+
+    #[test]
+    fn font_weight_400_vs_900() {
+        // Bundled faces are Regular/Italic only; crengine may pick a
+        // bolder face or synthesize emboldening. If this renders
+        // identical, the limitation is documented in the parity
+        // report instead of shipping a silent no-op assertion.
+        let (mut e, _a) = open_engine(480);
+        let mut t = Typography::default();
+        t.font_weight = 400;
+        let regular = render_with(&mut e, &t);
+        t.font_weight = 900;
+        let black = render_with(&mut e, &t);
+        assert_ne!(
+            black, regular,
+            "weight 900 must change rendering vs 400 (see parity report if this fails)"
+        );
+        t.font_weight = 400;
+        assert_eq!(render_with(&mut e, &t), regular, "400 must reset exactly");
+    }
+
+    #[test]
+    fn hyphenation_modes_differ_and_reset() {
+        // Dictionary vs Algorithmic vs Off on one narrow engine:
+        // every transition must take effect (no sticky force-algo).
+        let (mut e, _a) = open_engine(240);
+        let mut t = Typography {
+            font_size: 20,
+            ..Typography::default()
+        };
+        t.hyph_mode = HyphMode::Off;
+        let off = render_with(&mut e, &t);
+        t.hyph_mode = HyphMode::Dictionary;
+        t.hyph_language_override = Some("en".to_string());
+        let dict = render_with(&mut e, &t);
+        assert_ne!(dict, off, "Dictionary must differ from Off");
+        t.hyph_mode = HyphMode::Algorithmic;
+        let algo = render_with(&mut e, &t);
+        assert_ne!(algo, off, "Algorithmic must differ from Off");
+        t.hyph_mode = HyphMode::Dictionary;
+        assert_eq!(
+            render_with(&mut e, &t),
+            dict,
+            "Dictionary after Algorithmic must reset exactly (no sticky force-algo)"
+        );
+        t.hyph_mode = HyphMode::Off;
+        assert_eq!(
+            render_with(&mut e, &t),
+            off,
+            "Off after Dictionary must reset exactly"
+        );
+    }
+
+    #[test]
+    fn custom_font_copied_after_open_becomes_usable() {
+        // Live registration: a font file copied into the font dir
+        // AFTER the engine opened must become selectable via the
+        // wrapper's per-set_typography re-scan (this is what makes
+        // the UI's Custom Font picker work in-session).
+        //
+        // The font used is "Zora": Lora's TTF with its UTF-16BE name
+        // strings patched Lora->Zora (same length). A bundled family
+        // cannot be used here: fontMan registration is process-global,
+        // so other tests would already have registered it and the
+        // "before" render would resolve too.
+        fn patched_lora(file: &str) -> Vec<u8> {
+            let mut bytes = std::fs::read(Path::new("assets/fonts").join(file)).unwrap();
+            let from: [u8; 8] = [0, b'L', 0, b'o', 0, b'r', 0, b'a'];
+            let to: [u8; 8] = [0, b'Z', 0, b'o', 0, b'r', 0, b'a'];
+            for i in 0..bytes.len().saturating_sub(7) {
+                if bytes[i..i + 8] == from {
+                    bytes[i..i + 8].copy_from_slice(&to);
+                }
+            }
+            bytes
+        }
+        let assets = Assets::prepare().unwrap();
+        // Drop leftovers from a previously interrupted run of this test
+        // (the shared cache dir persists across runs).
+        for name in ["custom-zora-test.ttf", "custom-zora-test-italic.ttf"] {
+            let _ = std::fs::remove_file(assets.font_dir.join(name));
+        }
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device::X4);
+        let mut t = Typography::default();
+        t.font_face = "Zora".to_string();
+        let before = render_with(&mut e, &t);
+        // Copy the (patched) custom font in; next set_typography rescans.
+        std::fs::write(
+            assets.font_dir.join("custom-zora-test.ttf"),
+            patched_lora("Lora-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.font_dir.join("custom-zora-test-italic.ttf"),
+            patched_lora("Lora-Italic.ttf"),
+        )
+        .unwrap();
+        let after = render_with(&mut e, &t);
+        assert_ne!(
+            after, before,
+            "Zora copied in after open must change the render (live registration)"
+        );
+        // Cleanup so other tests/processes sharing the cache dir are
+        // unaffected (registration is by path; remove our files).
+        let _ = std::fs::remove_file(assets.font_dir.join("custom-zora-test.ttf"));
+        let _ = std::fs::remove_file(assets.font_dir.join("custom-zora-test-italic.ttf"));
     }
 
     #[test]

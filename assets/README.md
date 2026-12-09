@@ -14,17 +14,29 @@ repository is bundled alongside.
 | `Literata-Regular.ttf`, `Literata-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `Literata-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/literata/OFL.txt) |
 | `EBGaramond-Regular.ttf`, `EBGaramond-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `EBGaramond-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/ebgaramond/OFL.txt) |
 | `CrimsonPro-Regular.ttf`, `CrimsonPro-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `CrimsonPro-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/crimsonpro/OFL.txt) |
+| `NotoSerif-Regular.ttf`, `NotoSerif-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `NotoSerif-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/notoserif/OFL.txt) |
+| `NotoSans-Regular.ttf`, `NotoSans-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `NotoSans-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/notosans/OFL.txt) |
+| `SourceSerif4-Regular.ttf`, `SourceSerif4-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `SourceSerif4-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/sourceserif4/OFL.txt) |
+| `Lora-Regular.ttf`, `Lora-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `Lora-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/lora/OFL.txt) |
+| `OpenSans-Regular.ttf`, `OpenSans-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `OpenSans-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/opensans/OFL.txt) |
+| `Merriweather-Regular.ttf`, `Merriweather-Italic.ttf` | `../x4converter.rho.sh/fonts/` | SIL OFL 1.1 — `Merriweather-OFL.txt` (https://raw.githubusercontent.com/google/fonts/main/ofl/merriweather/OFL.txt) |
+
+Family names registered by crengine (from each TTF's name table), as used
+in the settings font list: Literata, EB Garamond, Crimson Pro, Noto Serif,
+Noto Sans, Source Serif 4, Lora, Open Sans, Merriweather.
 
 ## Hyphenation patterns (`hyph/`)
 
-CoolReader hyphenation dictionaries copied from `../xtc-converter.web.app/hyph/`.
-Each file's XML header names its upstream source in the `hyph-utf8` package
-(TeX hyphenation patterns, originally from http://www.hyphenation.org/tex);
-see the header of each `.pattern` file for its title, copyright and notice.
+CoolReader hyphenation dictionaries copied from `../xtc-converter.web.app/hyph/`
+(all 26 files present there: `ar bg bn cs da de el en en-gb es fa fi fr gu hu
+it mr nl pa pl pt ru ta te uk zh-latn-pinyin`). Each file's XML header names its
+upstream source in the `hyph-utf8` package (TeX hyphenation patterns,
+originally from http://www.hyphenation.org/tex); see the header of each
+`.pattern` file for its title, copyright and notice.
 
-| File | Upstream source (per file header) |
-| --- | --- |
-| `en.pattern` | `tex-hyph/hyph-utf8/.../hyph-en-us.tex` — American English; Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken |
-| `de.pattern` | `tex-hyph/hyph-utf8/.../hyph-de-1996.tex` — German, reformed orthography (2006); Deutschsprachige Trennmustermannschaft |
-| `fr.pattern` | `tex-hyph/hyph-utf8/.../hyph-fr.tex` — French; Copyright (C) 1994-2002 Daniel Flipo, Bernard Gaulle, 2016 Arthur Reutenauer |
-| `es.pattern` | `tex-hyph/hyph-utf8/.../hyph-es.tex` — Spanish; Copyright (C) 1993, 1997 Javier Bezos, 2001-2019 Javier Bezos, CervanTeX |
+Examples: `en.pattern` — American English; Copyright (C) 1990, 2004, 2005
+Gerard D.C. Kuiken. `de.pattern` — German, reformed orthography (2006);
+Deutschsprachige Trennmustermannschaft. `fr.pattern` — French; Copyright
+(C) 1994-2002 Daniel Flipo, Bernard Gaulle, 2016 Arthur Reutenauer.
+`es.pattern` — Spanish; Copyright (C) 1993, 1997 Javier Bezos, 2001-2019
+Javier Bezos, CervanTeX.

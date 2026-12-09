@@ -33,7 +33,11 @@ namespace {
 
 std::mutex g_mutex;
 bool g_engine_inited = false;
-std::set<std::string> g_registered_font_dirs;
+// Font files already handed to fontMan (by path). Re-scanning a dir
+// skips known files, so custom fonts copied into the font dir after
+// engine init (or after a book was opened) are picked up by the next
+// open / set_typography call without double-registering the rest.
+std::set<std::string> g_registered_font_files;
 std::string g_hyph_dir_inited; // hyph dir last passed to HyphMan::initDictionaries
 bool g_hyph_inited = false;
 
@@ -43,9 +47,22 @@ struct XtcBookImpl {
     int height = 800;
     int dpi = 0;
     std::vector<unsigned char> last_page; // cached 8-bit grayscale render
+    std::string font_dir; // for live re-scans (custom fonts)
+    // Initial (fresh-view) values captured at open, used as the
+    // reset targets for "Default" font face / alignment / margins.
+    // crengine props are sticky (propsApply stores every value into
+    // m_props with no per-prop delete in CRPropAccessor), so the
+    // only exact reset is re-applying the captured initial values:
+    // getDefaultFontFace() for the face, the styles.def.align macro
+    // for alignment, and the four margin props as initialized by
+    // propsUpdateDefaults (limitValueList default index 6 = 8).
+    std::string initial_font_face;
+    std::string initial_align_macro;
+    int initial_margins[4] = {8, 8, 8, 8}; // top, bottom, left, right
 };
 
-// Register .ttf/.ttc/.otf files found directly inside `dir` (non-recursive).
+// Register .ttf/.ttc/.otf files found directly inside `dir`
+// (non-recursive), skipping files already registered.
 void registerFontsInDir(const std::string& dir) {
     if (dir.empty() || !fontMan) {
         return;
@@ -63,7 +80,10 @@ void registerFontsInDir(const std::string& dir) {
         std::transform(ext.begin(), ext.end(), ext.begin(),
                        [](unsigned char c) { return (char)std::tolower(c); });
         if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") {
-            fontMan->RegisterFont(lString8(entry.path().string().c_str()));
+            std::string path = entry.path().string();
+            if (g_registered_font_files.insert(path).second) {
+                fontMan->RegisterFont(lString8(path.c_str()));
+            }
         }
     }
 }
@@ -77,9 +97,10 @@ void ensureEngineInit(const char* font_dir, const char* hyph_dir) {
         g_engine_inited = true;
     }
     if (font_dir && font_dir[0]) {
-        if (g_registered_font_dirs.insert(font_dir).second) {
-            registerFontsInDir(font_dir);
-        }
+        // Per-file dedupe inside registerFontsInDir makes this cheap
+        // to repeat; it is what lets a custom font copied into the
+        // dir later become visible without a process restart.
+        registerFontsInDir(font_dir);
     }
     if (fontMan && fontMan->GetFontCount() == 0) {
         // Fallback: Windows system fonts (e.g. fontconfig found none).
@@ -125,6 +146,61 @@ int ensurePaginated(XtcBookImpl* b) {
     }
     b->view->checkRender();
     return b->view->getPageCount();
+}
+
+// View stylesheet installed at open. This is crengine-ng's built-in
+// default stylesheet (lvdocview.cpp `def_stylesheet`, pinned tree)
+// verbatim. The built-in text hardcodes
+// `body { text-align: justify; ... }` and never references the
+// `styles.def.align` prop macro, so the alignment property had no
+// effect at all with the default stylesheet (a pre-existing dead
+// toggle). makeViewStylesheet() appends literal alignment rules for
+// body/p (later rules win for the same selector), generated from the
+// current alignment value; alignment -1 regenerates with the macro
+// value captured at open ("text-align: justify"), reproducing the
+// unforced layout exactly. (The $styles.def.align macro is still
+// set as a prop for consistency, but substitution alone was not
+// sufficient: updateDocStyleSheet() only re-substitutes when
+// setStyleSheet() has flagged the stylesheet dirty.)
+const char* kViewStylesheetBase =
+    "image { text-align: center; text-indent: 0px } \n"
+    "empty-line { height: 1em; } \n"
+    "sub { vertical-align: sub; font-size: 70% }\n"
+    "sup { vertical-align: super; font-size: 70% }\n"
+    "body > image, section > image { text-align: center; margin-before: 1em; margin-after: 1em }\n"
+    "p > image { display: inline }\n"
+    "a { vertical-align: super; font-size: 80% }\n"
+    "p { margin-top:0em; margin-bottom: 0em }\n"
+    "text-author { font-weight: bold; font-style: italic; margin-left: 5%}\n"
+    "empty-line { height: 1em }\n"
+    "epigraph { margin-left: 30%; margin-right: 4%; text-align: left; text-indent: 1px; font-style: italic; margin-top: 15px; margin-bottom: 25px; font-family: serif }\n"
+    "strong, b { font-weight: bold }\n"
+    "emphasis, i { font-style: italic }\n"
+    "title { text-align: center; text-indent: 0px; font-size: 130%; font-weight: bold; margin-top: 10px; margin-bottom: 10px; font-family: serif }\n"
+    "subtitle { text-align: center; text-indent: 0px; font-size: 150%; margin-top: 10px; margin-bottom: 10px }\n"
+    "title { page-break-before: always; page-break-inside: avoid; page-break-after: avoid; }\n"
+    "body { text-align: justify; text-indent: 2em }\n"
+    "cite { margin-left: 30%; margin-right: 4%; text-align: justyfy; text-indent: 0px;  margin-top: 20px; margin-bottom: 20px; font-family: serif }\n"
+    "td, th { text-indent: 0px; font-size: 80%; margin-left: 2px; margin-right: 2px; margin-top: 2px; margin-bottom: 2px; text-align: left; padding: 2px }\n"
+    "th { font-weight: bold }\n"
+    "table > caption { padding: 2px; text-indent: 0px; font-size: 80%; font-weight: bold; text-align: left; background-color: #AAAAAA }\n"
+    "table { border-spacing:2px;}\n"
+    "body[name=\"notes\"] { font-size: 70%; }\n"
+    "body[name=\"notes\"]  section[id] { text-align: left; }\n"
+    "body[name=\"notes\"]  section[id] title { display: block; text-align: left; font-size: 110%; font-weight: bold; page-break-before: auto; page-break-inside: auto; page-break-after: auto; }\n"
+    "body[name=\"notes\"]  section[id] title p { text-align: left; display: inline }\n"
+    "body[name=\"notes\"]  section[id] empty-line { display: inline }\n"
+    "code, pre { display: block; white-space: pre; font-family: monospace }\n";
+
+// Base stylesheet + literal alignment rules for body and p (text-align
+// does not reliably inherit to paragraphs in this renderer).
+lString8 makeViewStylesheet(const std::string& align_value) {
+    lString8 css(kViewStylesheetBase);
+    if (!align_value.empty()) {
+        css << "body { " << align_value.c_str() << " }\n";
+        css << "p { " << align_value.c_str() << " }\n";
+    }
+    return css;
 }
 
 void applyProps(LVDocView* view, CRPropRef props) {
@@ -194,6 +270,28 @@ XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* 
     b->view = view;
     b->width = view->GetWidth();
     b->height = view->GetHeight();
+    b->font_dir = font_dir ? font_dir : "";
+    // Capture the fresh-view reset targets BEFORE any typography is
+    // applied (see XtcBookImpl). getDefaultFontFace() is the member
+    // actually used for document rendering (propsUpdateDefaults'
+    // PROP_FONT_FACE default is a different value and is NOT what a
+    // fresh view renders with).
+    b->initial_font_face = view->getDefaultFontFace().c_str();
+    {
+        CRPropRef cur = view->propsGetCurrent();
+        if (!cur.isNull()) {
+            lString32 am = cur->getStringDef("styles.def.align", "text-align: justify");
+            b->initial_align_macro = UnicodeToUtf8(am).c_str();
+            b->initial_margins[0] = cur->getIntDef(PROP_PAGE_MARGIN_TOP, 8);
+            b->initial_margins[1] = cur->getIntDef(PROP_PAGE_MARGIN_BOTTOM, 8);
+            b->initial_margins[2] = cur->getIntDef(PROP_PAGE_MARGIN_LEFT, 8);
+            b->initial_margins[3] = cur->getIntDef(PROP_PAGE_MARGIN_RIGHT, 8);
+        }
+    }
+    // Install the view stylesheet with literal alignment rules for
+    // the initial alignment (see makeViewStylesheet). At open, before
+    // any render.
+    view->setStyleSheet(makeViewStylesheet(b->initial_align_macro));
     return reinterpret_cast<XtcBook*>(b);
 }
 
@@ -236,7 +334,9 @@ void xtc_book_set_screen(XtcBook* book, int width, int height, int dpi) {
 void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size,
                              int line_spacing_pct, int margin_top, int margin_bottom,
                              int margin_left, int margin_right, int alignment,
-                             const char* hyph_language) {
+                             const char* hyph_language, int hyph_mode,
+                             int font_weight, int word_spacing_pct,
+                             int ignore_doc_margins) {
     if (!book) {
         return;
     }
@@ -245,27 +345,56 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
     if (!b->view) {
         return;
     }
+    // Pick up custom fonts copied into the font dir since open.
+    if (!b->font_dir.empty()) {
+        registerFontsInDir(b->font_dir);
+    }
     CRPropRef props = LVCreatePropsContainer();
     if (font_face && font_face[0]) {
         props->setString(PROP_FONT_FACE, font_face);
+    } else if (font_face) {
+        // "" = RESET to the captured initial default face. Props are
+        // sticky in m_props, so skipping the prop (the old behavior)
+        // left a previously forced face in effect forever.
+        if (!b->initial_font_face.empty()) {
+            props->setString(PROP_FONT_FACE, b->initial_font_face.c_str());
+        }
     }
+    // font_face == NULL: leave the face unchanged.
     if (font_size > 0) {
         props->setInt(PROP_FONT_SIZE, font_size);
+    }
+    if (font_weight > 0) {
+        props->setInt(PROP_FONT_BASE_WEIGHT, font_weight);
+    }
+    if (word_spacing_pct > 0) {
+        props->setInt(PROP_FORMAT_SPACE_WIDTH_SCALE_PERCENT, word_spacing_pct);
     }
     if (line_spacing_pct > 0) {
         props->setInt(PROP_INTERLINE_SPACE, line_spacing_pct);
     }
-    if (margin_top >= 0) {
-        props->setInt(PROP_PAGE_MARGIN_TOP, margin_top);
-    }
-    if (margin_bottom >= 0) {
-        props->setInt(PROP_PAGE_MARGIN_BOTTOM, margin_bottom);
-    }
-    if (margin_left >= 0) {
-        props->setInt(PROP_PAGE_MARGIN_LEFT, margin_left);
-    }
-    if (margin_right >= 0) {
-        props->setInt(PROP_PAGE_MARGIN_RIGHT, margin_right);
+    if (ignore_doc_margins) {
+        if (margin_top >= 0) {
+            props->setInt(PROP_PAGE_MARGIN_TOP, margin_top);
+        }
+        if (margin_bottom >= 0) {
+            props->setInt(PROP_PAGE_MARGIN_BOTTOM, margin_bottom);
+        }
+        if (margin_left >= 0) {
+            props->setInt(PROP_PAGE_MARGIN_LEFT, margin_left);
+        }
+        if (margin_right >= 0) {
+            props->setInt(PROP_PAGE_MARGIN_RIGHT, margin_right);
+        }
+    } else {
+        // "Respect document margins": re-apply the page-margin props
+        // captured at open (propsUpdateDefaults' initialized values)
+        // instead of the slider values. updatePageMargins() reads
+        // m_props, so this exactly restores the never-forced layout.
+        props->setInt(PROP_PAGE_MARGIN_TOP, b->initial_margins[0]);
+        props->setInt(PROP_PAGE_MARGIN_BOTTOM, b->initial_margins[1]);
+        props->setInt(PROP_PAGE_MARGIN_LEFT, b->initial_margins[2]);
+        props->setInt(PROP_PAGE_MARGIN_RIGHT, b->initial_margins[3]);
     }
     // No dedicated alignment property in crengine-ng; the default stylesheet
     // exposes it as the `styles.def.align` style macro.
@@ -279,8 +408,54 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
     }
     if (align_css) {
         props->setString("styles.def.align", align_css);
+    } else if (alignment < 0) {
+        // -1 = Default: restore the macro captured at open (the
+        // fresh-view default stylesheet value), undoing any forcing.
+        if (!b->initial_align_macro.empty()) {
+            props->setString("styles.def.align", b->initial_align_macro.c_str());
+        }
     }
-    if (hyph_language && hyph_language[0]) {
+    bool alignment_sent = (align_css != nullptr) || alignment < 0;
+    if (hyph_mode == 0 || hyph_mode == 1 || hyph_mode == 2) {
+        // Explicit modes. PROP_TEXTLANG_HYPH_FORCE_ALGORITHMIC is set
+        // on EVERY call so an algorithmic run can never stick into a
+        // later dictionary/off run (propsApply replays m_props).
+        if (hyph_mode == 0) {
+            // Off: the "@none" dictionary + disabled flag (see the
+            // legacy branch below for why both are required).
+            props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, false);
+            props->setBool(PROP_TEXTLANG_HYPH_FORCE_ALGORITHMIC, false);
+            props->setString(PROP_HYPHENATION_DICT, PROP_HYPHENATION_DICT_VALUE_NONE);
+            HyphMan::activateDictionary(lString32(HYPH_DICT_ID_NONE));
+        } else if (hyph_mode == 2) {
+            // Algorithmic: built-in algorithm dictionary, forced.
+            props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, true);
+            props->setBool(PROP_TEXTLANG_HYPH_FORCE_ALGORITHMIC, true);
+            if (hyph_language && hyph_language[0]) {
+                props->setString(PROP_TEXTLANG_MAIN_LANG, hyph_language);
+            }
+            props->setString(PROP_HYPHENATION_DICT, PROP_HYPHENATION_DICT_VALUE_ALGORITHM);
+            HyphMan::activateDictionary(lString32(HYPH_DICT_ID_ALGORITHM));
+        } else {
+            // Dictionary mode for `hyph_language`.
+            props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, true);
+            props->setBool(PROP_TEXTLANG_HYPH_FORCE_ALGORITHMIC, false);
+            if (hyph_language && hyph_language[0]) {
+                props->setString(PROP_TEXTLANG_MAIN_LANG, hyph_language);
+                std::string lower(hyph_language);
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char c) { return (char)std::tolower(c); });
+                std::string dict_id = lower + ".pattern";
+                props->setString(PROP_HYPHENATION_DICT, dict_id.c_str());
+                HyphMan::activateDictionary(lString32(Utf8ToUnicode(lString8(dict_id.c_str()))));
+            } else {
+                // No language resolved: fall back to the algorithm
+                // dictionary rather than a wrong-language pattern.
+                props->setString(PROP_HYPHENATION_DICT, PROP_HYPHENATION_DICT_VALUE_ALGORITHM);
+                HyphMan::activateDictionary(lString32(HYPH_DICT_ID_ALGORITHM));
+            }
+        }
+    } else if (hyph_language && hyph_language[0]) {
         // Enable hyphenation for `hyph_language`.
         props->setString(PROP_TEXTLANG_MAIN_LANG, hyph_language);
         props->setBool(PROP_TEXTLANG_HYPHENATION_ENABLED, true);
@@ -313,6 +488,14 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
     }
     // hyph_language == NULL: leave hyphenation settings unchanged.
     applyProps(b->view, props);
+    if (alignment_sent) {
+        // Regenerate the stylesheet with the new literal alignment:
+        // propsApply alone never re-runs stylesheet substitution
+        // (m_stylesheetNeedsUpdate is set only by setStyleSheet(),
+        // and updateDocStyleSheet() early-returns once rendered).
+        std::string align_value = align_css ? align_css : b->initial_align_macro;
+        b->view->setStyleSheet(makeViewStylesheet(align_value));
+    }
     b->last_page.clear();
 }
 

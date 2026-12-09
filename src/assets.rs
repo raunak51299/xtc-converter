@@ -44,13 +44,91 @@ const FONT_FILES: &[(&str, &[u8])] = &[
         "CrimsonPro-Italic.ttf",
         include_bytes!("../assets/fonts/CrimsonPro-Italic.ttf"),
     ),
+    (
+        "NotoSerif-Regular.ttf",
+        include_bytes!("../assets/fonts/NotoSerif-Regular.ttf"),
+    ),
+    (
+        "NotoSerif-Italic.ttf",
+        include_bytes!("../assets/fonts/NotoSerif-Italic.ttf"),
+    ),
+    (
+        "NotoSans-Regular.ttf",
+        include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+    ),
+    (
+        "NotoSans-Italic.ttf",
+        include_bytes!("../assets/fonts/NotoSans-Italic.ttf"),
+    ),
+    (
+        "SourceSerif4-Regular.ttf",
+        include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf"),
+    ),
+    (
+        "SourceSerif4-Italic.ttf",
+        include_bytes!("../assets/fonts/SourceSerif4-Italic.ttf"),
+    ),
+    (
+        "Lora-Regular.ttf",
+        include_bytes!("../assets/fonts/Lora-Regular.ttf"),
+    ),
+    ("Lora-Italic.ttf", include_bytes!("../assets/fonts/Lora-Italic.ttf")),
+    (
+        "OpenSans-Regular.ttf",
+        include_bytes!("../assets/fonts/OpenSans-Regular.ttf"),
+    ),
+    (
+        "OpenSans-Italic.ttf",
+        include_bytes!("../assets/fonts/OpenSans-Italic.ttf"),
+    ),
+    (
+        "Merriweather-Regular.ttf",
+        include_bytes!("../assets/fonts/Merriweather-Regular.ttf"),
+    ),
+    (
+        "Merriweather-Italic.ttf",
+        include_bytes!("../assets/fonts/Merriweather-Italic.ttf"),
+    ),
+];
+
+/// Hyphenation pattern language codes bundled in [`HYPH_FILES`]
+/// (file name minus `.pattern`), sorted. Used by the settings UI
+/// language combo and by the worker's Auto-language resolution.
+pub const HYPH_LANGUAGES: &[&str] = &[
+    "ar", "bg", "bn", "cs", "da", "de", "el", "en", "en-gb", "es", "fa", "fi", "fr", "gu",
+    "hu", "it", "mr", "nl", "pa", "pl", "pt", "ru", "ta", "te", "uk", "zh-latn-pinyin",
 ];
 
 const HYPH_FILES: &[(&str, &[u8])] = &[
-    ("en.pattern", include_bytes!("../assets/hyph/en.pattern")),
+    ("ar.pattern", include_bytes!("../assets/hyph/ar.pattern")),
+    ("bg.pattern", include_bytes!("../assets/hyph/bg.pattern")),
+    ("bn.pattern", include_bytes!("../assets/hyph/bn.pattern")),
+    ("cs.pattern", include_bytes!("../assets/hyph/cs.pattern")),
+    ("da.pattern", include_bytes!("../assets/hyph/da.pattern")),
     ("de.pattern", include_bytes!("../assets/hyph/de.pattern")),
-    ("fr.pattern", include_bytes!("../assets/hyph/fr.pattern")),
+    ("el.pattern", include_bytes!("../assets/hyph/el.pattern")),
+    ("en.pattern", include_bytes!("../assets/hyph/en.pattern")),
+    ("en-gb.pattern", include_bytes!("../assets/hyph/en-gb.pattern")),
     ("es.pattern", include_bytes!("../assets/hyph/es.pattern")),
+    ("fa.pattern", include_bytes!("../assets/hyph/fa.pattern")),
+    ("fi.pattern", include_bytes!("../assets/hyph/fi.pattern")),
+    ("fr.pattern", include_bytes!("../assets/hyph/fr.pattern")),
+    ("gu.pattern", include_bytes!("../assets/hyph/gu.pattern")),
+    ("hu.pattern", include_bytes!("../assets/hyph/hu.pattern")),
+    ("it.pattern", include_bytes!("../assets/hyph/it.pattern")),
+    ("mr.pattern", include_bytes!("../assets/hyph/mr.pattern")),
+    ("nl.pattern", include_bytes!("../assets/hyph/nl.pattern")),
+    ("pa.pattern", include_bytes!("../assets/hyph/pa.pattern")),
+    ("pl.pattern", include_bytes!("../assets/hyph/pl.pattern")),
+    ("pt.pattern", include_bytes!("../assets/hyph/pt.pattern")),
+    ("ru.pattern", include_bytes!("../assets/hyph/ru.pattern")),
+    ("ta.pattern", include_bytes!("../assets/hyph/ta.pattern")),
+    ("te.pattern", include_bytes!("../assets/hyph/te.pattern")),
+    ("uk.pattern", include_bytes!("../assets/hyph/uk.pattern")),
+    (
+        "zh-latn-pinyin.pattern",
+        include_bytes!("../assets/hyph/zh-latn-pinyin.pattern"),
+    ),
 ];
 
 static TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -128,7 +206,20 @@ mod tests {
             "EBGaramond-Italic.ttf",
             "CrimsonPro-Regular.ttf",
             "CrimsonPro-Italic.ttf",
+            "NotoSerif-Regular.ttf",
+            "NotoSerif-Italic.ttf",
+            "NotoSans-Regular.ttf",
+            "NotoSans-Italic.ttf",
+            "SourceSerif4-Regular.ttf",
+            "SourceSerif4-Italic.ttf",
+            "Lora-Regular.ttf",
+            "Lora-Italic.ttf",
+            "OpenSans-Regular.ttf",
+            "OpenSans-Italic.ttf",
+            "Merriweather-Regular.ttf",
+            "Merriweather-Italic.ttf",
         ];
+        assert_eq!(expected_fonts.len(), FONT_FILES.len());
         for name in expected_fonts {
             let path = assets.font_dir.join(name);
             assert!(path.exists(), "missing font file: {}", path.display());
@@ -143,7 +234,11 @@ mod tests {
             );
         }
 
-        let expected_patterns = ["en.pattern", "de.pattern", "fr.pattern", "es.pattern"];
+        let expected_patterns: Vec<String> = HYPH_LANGUAGES
+            .iter()
+            .map(|c| format!("{c}.pattern"))
+            .collect();
+        assert_eq!(expected_patterns.len(), HYPH_FILES.len());
         for name in expected_patterns {
             let path = assets.hyph_dir.join(name);
             assert!(
