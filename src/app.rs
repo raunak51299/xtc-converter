@@ -173,6 +173,14 @@ pub struct App {
     /// Current export phase label ("Compressing"/"Writing") from the
     /// worker's `ExportPhase` events.
     export_phase: Option<&'static str>,
+    /// All EPUBs loaded this session (picker multi-select + drops,
+    /// deduplicated by path, in load order). The worker converts
+    /// ONE book at a time; switching files re-opens via
+    /// `Command::Open` — no multi-book retention anywhere.
+    loaded_files: Vec<std::path::PathBuf>,
+    /// Index into `loaded_files` of the book currently open in the
+    /// preview/worker, if any.
+    current_file: Option<usize>,
 }
 
 impl App {
@@ -229,6 +237,8 @@ impl App {
             window_size,
             persist_dirty_since: None,
             export_phase: None,
+            loaded_files: Vec::new(),
+            current_file: None,
         }
     }
 
@@ -610,9 +620,9 @@ impl App {
         self.clamp_current_page();
     }
 
-    /// Drag-and-drop: open the first dropped `.epub` through the same
-    /// flow as the Open button (`start_open_run`), respecting the
-    /// same in-flight gating (`can_open`). Non-EPUB drops are ignored.
+    /// Drag-and-drop: APPEND every dropped `.epub` to the file list
+    /// (see `add_files`): the first becomes current and opens only
+    /// when no book is current. Non-EPUB drops are ignored.
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
@@ -621,10 +631,9 @@ impl App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if let Some(path) = epub_from_drop(&paths) {
-            if self.can_open() {
-                self.start_open_run(path);
-            }
+        let epubs = epubs_from_drop(&paths);
+        if !epubs.is_empty() {
+            self.add_files(&epubs);
         }
     }
 
@@ -634,15 +643,120 @@ impl App {
         }
         let picked = rfd::FileDialog::new()
             .add_filter("EPUB book", &["epub"])
-            .pick_file();
-        let Some(path) = picked else { return };
+            .pick_files();
+        let Some(paths) = picked else { return };
+        if paths.is_empty() {
+            return;
+        }
+        // Append semantics (rho-style): picked files join the list;
+        // they do NOT switch away from a book already open. Only
+        // when nothing is current does the first picked file open.
+        self.add_files(&paths);
+    }
+
+    /// Append `paths` to the loaded-file list (deduplicated by
+    /// path). If no book is current, the first newly appended file
+    /// becomes current and opens (through `start_open_run`, gated
+    /// by `can_open`); if a book is already current, appended files
+    /// simply join the list without switching.
+    fn add_files(&mut self, paths: &[std::path::PathBuf]) {
+        let added = add_files_dedup(&mut self.loaded_files, paths);
+        if added.is_empty() || self.current_file.is_some() {
+            return;
+        }
+        let first = added[0].clone();
+        if let Some(pos) = self.loaded_files.iter().position(|p| *p == first) {
+            self.current_file = Some(pos);
+            if self.can_open() {
+                self.start_open_run(first);
+            }
+        }
+    }
+
+    /// Switch the preview/worker to `loaded_files[index]` via a
+    /// fresh `Open` run (counted by `note_run_started` in
+    /// `start_open_run`). Ignored while a run is in flight — the
+    /// same in-flight gating as opening a new book (I1a).
+    fn switch_to_file(&mut self, index: usize) {
+        if self.current_file == Some(index) || !self.can_open() {
+            return;
+        }
+        let Some(path) = self.loaded_files.get(index).cloned() else {
+            return;
+        };
+        self.current_file = Some(index);
         self.start_open_run(path);
+    }
+
+    /// Remove `loaded_files[index]`. Ignored while a run is in
+    /// flight (see `switch_to_file`). Removing the current file
+    /// opens the neighbor that slides into its place (or the new
+    /// last file); removing the final file clears the display and
+    /// tells the worker to forget its book (`Command::ClearBook`),
+    /// so no stale book stays exportable/answerable.
+    fn remove_loaded_file(&mut self, index: usize) {
+        if !self.can_open() {
+            return;
+        }
+        match remove_file_at(&mut self.loaded_files, &mut self.current_file, index) {
+            Some(path) => self.start_open_run(path),
+            None if self.loaded_files.is_empty() => {
+                self.clear_display_state();
+                self.worker.send(Command::ClearBook);
+            }
+            None => {}
+        }
+    }
+
+    /// Forget every loaded file; same display/worker clearing as
+    /// removing the last file. Ignored while a run is in flight.
+    fn clear_loaded_files(&mut self) {
+        if !self.can_open() || self.loaded_files.is_empty() {
+            return;
+        }
+        self.loaded_files.clear();
+        self.current_file = None;
+        self.clear_display_state();
+        self.worker.send(Command::ClearBook);
+    }
+
+    /// Reset all per-book display state (pages, metadata, TOC,
+    /// preview) as if no book had ever been opened. The worker
+    /// side is cleared separately via `Command::ClearBook` by the
+    /// callers; together they leave no stale exportable book.
+    fn clear_display_state(&mut self) {
+        self.pages.clear();
+        self.pending_pages.clear();
+        self.pending_page_count = 0;
+        self.page_count = 0;
+        self.current_page = 0;
+        self.toc.clear();
+        self.metadata = None;
+        self.pending_toc.clear();
+        self.pending_metadata = None;
+        self.file_name = None;
+        self.title_buffer.clear();
+        self.author_buffer.clear();
+        self.completed_quality = None;
+        self.progress = None;
+        self.preview_texture = None;
+        self.texture_page = None;
+        self.failed_texture = None;
+        self.book_open = false;
+        self.run_error = false;
+        self.pages_version += 1;
     }
 
     /// Begin an `Open` run for `path` (the send site counted by
     /// final review I1a): resets to a fresh book and records one
     /// in-flight run, paired with its terminal `Done`.
     fn start_open_run(&mut self, path: std::path::PathBuf) {
+        // Keep the file list's current marker in sync when the
+        // opened path is one of the loaded files (switch/remove
+        // flows set it beforehand; this covers every send site).
+        if let Some(pos) = self.loaded_files.iter().position(|p| *p == path) {
+            self.current_file = Some(pos);
+        }
         self.file_name = Some(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -963,6 +1077,66 @@ impl App {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Settings");
+                    ui.separator();
+
+                    // ---- Files group (multi-file list) ----
+                    // Rows: click = switch (fresh Open run), × =
+                    // remove, current row highlighted. All actions
+                    // are gated by `can_open` (ignored while a
+                    // conversion run is in flight, I1a).
+                    ui.label(egui::RichText::new("Files").strong());
+                    let can_act = self.can_open();
+                    let rows: Vec<(usize, String, bool)> = self
+                        .loaded_files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            (
+                                i,
+                                p.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| p.display().to_string()),
+                                self.current_file == Some(i),
+                            )
+                        })
+                        .collect();
+                    let mut switch_to: Option<usize> = None;
+                    let mut remove_idx: Option<usize> = None;
+                    let mut clear_all = false;
+                    if rows.is_empty() {
+                        ui.label("No files loaded");
+                    } else {
+                        for (i, name, is_current) in &rows {
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(can_act, |ui| {
+                                    if ui.selectable_label(*is_current, name.as_str()).clicked()
+                                        && !is_current
+                                    {
+                                        switch_to = Some(*i);
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        remove_idx = Some(*i);
+                                    }
+                                });
+                            });
+                        }
+                        if ui
+                            .add_enabled(can_act, egui::Button::new("Clear all"))
+                            .clicked()
+                        {
+                            clear_all = true;
+                        }
+                    }
+                    if let Some(i) = switch_to {
+                        self.switch_to_file(i);
+                    }
+                    if let Some(i) = remove_idx {
+                        self.remove_loaded_file(i);
+                    }
+                    if clear_all {
+                        self.clear_loaded_files();
+                    }
+
                     ui.separator();
 
                     // ---- Font group ----
@@ -1651,13 +1825,76 @@ fn toc_indent(depth: u8) -> f32 {
 /// First `.epub` path (case-insensitive extension) in a drag-drop
 /// set, if any. Non-EPUB drops are ignored.
 fn epub_from_drop(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    epubs_from_drop(paths).into_iter().next()
+}
+
+/// Every `.epub` path (case-insensitive extension) in a drag-drop
+/// set, in drop order. Non-EPUB drops are ignored.
+fn epubs_from_drop(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
     paths
         .iter()
-        .find(|p| {
+        .filter(|p| {
             p.extension()
                 .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("epub"))
         })
         .cloned()
+        .collect()
+}
+
+/// Append `incoming` to `list`, skipping paths already present
+/// (dedup by path equality, including duplicates within
+/// `incoming` itself). Returns the paths actually appended, in
+/// order.
+fn add_files_dedup(
+    list: &mut Vec<std::path::PathBuf>,
+    incoming: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut added = Vec::new();
+    for path in incoming {
+        if !list.contains(path) {
+            list.push(path.clone());
+            added.push(path.clone());
+        }
+    }
+    added
+}
+
+/// Remove `list[index]` and fix up `current`. Returns
+/// `Some(path)` — the neighbor the caller must now open — only
+/// when the removed file WAS current and a neighbor remains
+/// (the next file, or the previous one when the last was
+/// removed). Removing a non-current file shifts `current` when
+/// needed and needs no reopen (`None`); removing the last file
+/// overall sets `current` to `None` (`None` — the caller clears
+/// display/worker). Out-of-range indexes are no-ops.
+fn remove_file_at(
+    list: &mut Vec<std::path::PathBuf>,
+    current: &mut Option<usize>,
+    index: usize,
+) -> Option<std::path::PathBuf> {
+    if index >= list.len() {
+        return None;
+    }
+    list.remove(index);
+    match *current {
+        None => None,
+        Some(c) if index > c => None,
+        Some(c) if index < c => {
+            *current = Some(c - 1);
+            None
+        }
+        Some(_) => {
+            // Removed the current file itself.
+            if list.is_empty() {
+                *current = None;
+                None
+            } else {
+                let next = index.min(list.len() - 1);
+                *current = Some(next);
+                Some(list[next].clone())
+            }
+        }
+    }
 }
 
 /// Empty/whitespace-only text becomes `None` (fall back to book data).
@@ -1947,6 +2184,90 @@ mod tests {
         assert_eq!(epub_from_drop(&[p("a.txt"), p("b.pdf")]), None);
         assert_eq!(epub_from_drop(&[]), None);
         assert_eq!(epub_from_drop(&[p("noext"), p("x.epub.bak")]), None);
+    }
+
+    #[test]
+    fn epubs_from_drop_keeps_all_epubs_in_order() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(
+            epubs_from_drop(&[p("a.txt"), p("b.epub"), p("C.EPUB"), p("d.pdf"), p("e.epub")]),
+            vec![p("b.epub"), p("C.EPUB"), p("e.epub")]
+        );
+        assert!(epubs_from_drop(&[]).is_empty());
+        assert!(epubs_from_drop(&[p("a.txt"), p("x.epub.bak")]).is_empty());
+    }
+
+    #[test]
+    fn add_files_dedup_appends_only_new_paths() {
+        let p = |s: &str| PathBuf::from(s);
+        let mut list = vec![p("a.epub")];
+        let added = add_files_dedup(&mut list, &[p("a.epub"), p("b.epub"), p("b.epub"), p("c.epub")]);
+        assert_eq!(added, vec![p("b.epub"), p("c.epub")]);
+        assert_eq!(list, vec![p("a.epub"), p("b.epub"), p("c.epub")]);
+        let added = add_files_dedup(&mut list, &[p("c.epub")]);
+        assert!(added.is_empty());
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn remove_file_at_fixes_current_index() {
+        let p = |s: &str| PathBuf::from(s);
+        // Remove before current: index shifts, no reopen needed.
+        let mut list = vec![p("a"), p("b"), p("c")];
+        let mut cur = Some(2);
+        assert_eq!(remove_file_at(&mut list, &mut cur, 0), None);
+        assert_eq!(cur, Some(1));
+        // Remove after current: unchanged.
+        cur = Some(0);
+        assert_eq!(remove_file_at(&mut list, &mut cur, 1), None);
+        assert_eq!(cur, Some(0));
+        // Remove current (middle): next slides in and must be opened.
+        let mut list = vec![p("a"), p("b"), p("c")];
+        let mut cur = Some(1);
+        assert_eq!(remove_file_at(&mut list, &mut cur, 1), Some(p("c")));
+        assert_eq!(cur, Some(1));
+        assert_eq!(list, vec![p("a"), p("c")]);
+        // Remove current (last): previous becomes current, must open.
+        let mut cur = Some(1);
+        assert_eq!(remove_file_at(&mut list, &mut cur, 1), Some(p("a")));
+        assert_eq!(cur, Some(0));
+        // Remove the sole file: current becomes None, nothing to open
+        // (caller clears display + worker book).
+        assert_eq!(remove_file_at(&mut list, &mut cur, 0), None);
+        assert_eq!(cur, None);
+        assert!(list.is_empty());
+        // No current: removal still works, current stays None.
+        let mut list = vec![p("a")];
+        let mut cur: Option<usize> = None;
+        assert_eq!(remove_file_at(&mut list, &mut cur, 0), None);
+        assert_eq!(cur, None);
+        assert!(list.is_empty());
+        // Out-of-range removal is a safe no-op.
+        let mut list = vec![p("a")];
+        assert_eq!(remove_file_at(&mut list, &mut cur, 9), None);
+        assert_eq!(list, vec![p("a")]);
+    }
+
+    #[test]
+    fn app_add_files_opens_first_when_none_and_appends_without_switching() {
+        let mut app = App::new();
+        let mini = PathBuf::from("tests/fixtures/mini.epub");
+        app.add_files(&[mini.clone()]);
+        assert_eq!(app.loaded_files, vec![mini.clone()]);
+        assert_eq!(app.current_file, Some(0));
+        assert_eq!(app.in_flight_runs, 1, "first file must open");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.pages.is_empty());
+        // Appending while a book is current does NOT switch or reopen.
+        let other = PathBuf::from("tests/fixtures/other.epub");
+        app.add_files(&[other.clone(), mini.clone()]);
+        assert_eq!(app.loaded_files, vec![mini, other]);
+        assert_eq!(app.current_file, Some(0));
+        assert_eq!(app.in_flight_runs, 0, "append must not start a run");
     }
 
     #[test]

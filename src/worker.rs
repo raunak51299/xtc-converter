@@ -279,6 +279,11 @@ pub enum Command {
         zip_path: PathBuf,
         compress: bool,
     },
+    /// Forget the open book and its exportable snapshot (engine
+    /// dropped). Emits no event and starts no run — used when the
+    /// app removes the last loaded file so no stale book remains
+    /// exportable or answerable to a later `Apply`.
+    ClearBook,
     /// Cancel the most recently sent `Open`/`Apply` run. Applied at
     /// send time via the generation counter; the queued command itself
     /// is a no-op. Cancelling with no run active or queued emits no
@@ -445,7 +450,7 @@ impl WorkerHandle {
                     state.cancelled_run_id = state.next_run_id;
                     0
                 }
-                Command::Export { .. } => 0,
+                Command::Export { .. } | Command::ClearBook => 0,
             }
         };
         // If the worker thread has exited there is nobody to notify.
@@ -531,6 +536,7 @@ fn worker_main(
             // target run id at send time. Setting anything here would
             // let a stale queued Cancel abort a newer run.
             Command::Cancel => {}
+            Command::ClearBook => state.clear_book(),
             Command::Open(path) => handle_open(&mut state, &path, &ev_tx, &cancel, run_id),
             Command::Apply(settings) => {
                 // Coalesce: pull everything that is already queued and
@@ -2190,6 +2196,29 @@ mod tests {
             paginated[1],
             "the newer (superseding) run must stream every page"
         );
+    }
+
+    #[test]
+    fn clear_book_drops_exportable_snapshot() {
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let _ = collect_until_done(&w, Duration::from_secs(60));
+        w.send(Command::ClearBook);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("gone.xtc");
+        w.send(Command::Export {
+            path: dest.clone(),
+            title_override: None,
+            author_override: None,
+        });
+        let events = collect_until(&w, Duration::from_secs(60), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Error(m) if m == "no pages to export")),
+            "cleared book must not be exportable: {events:?}"
+        );
+        assert!(!dest.exists());
     }
 
     fn collect_until_export_all(w: &WorkerHandle, timeout: Duration) -> Vec<Event> {
