@@ -492,19 +492,18 @@ impl App {
     }
 
     /// Restore all persisted settings to their defaults: panel
-    /// state, the tracked window size (via a viewport command), a
-    /// debounced rerun if a book is open, and a debounced save.
+    /// state, a debounced rerun if a book is open, a debounced
+    /// save — and maximize the window (the app's always-maximized
+    /// policy, matching `.with_maximized(true)` at startup in
+    /// `main.rs`; an `InnerSize` command would un-maximize the
+    /// window and shrink it to the default size).
     fn reset_settings(&mut self, ctx: &egui::Context) {
         let defaults = Settings::default();
         self.settings = defaults.to_convert_settings();
         // Custom fonts are the user's library, not a preference:
         // resetting settings keeps them registered.
         self.compress = defaults.compress;
-        self.window_size = [defaults.window_width, defaults.window_height];
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
-            defaults.window_width,
-            defaults.window_height,
-        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         self.mark_dirty();
     }
 
@@ -2628,6 +2627,42 @@ mod tests {
         app.submit_page_jump(10);
         assert_eq!(app.current_page, 2, "valid jump is 1-based");
         assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn reset_settings_maximizes_window_instead_of_resizing_to_default() {
+        // Regression: Reset used to send ViewportCommand::InnerSize
+        // (default windowed size), which un-maximizes the window.
+        // The app policy is always-maximized (startup
+        // `.with_maximized(true)`), so Reset must send
+        // Maximized(true) and no InnerSize.
+        let mut app = App::new();
+        app.settings.typography.font_face = "Literata".to_string();
+        app.compress = true;
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            app.reset_settings(ctx);
+        });
+        let commands: Vec<&egui::ViewportCommand> = output
+            .viewport_output
+            .values()
+            .flat_map(|o| o.commands.iter())
+            .collect();
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Maximized(true))),
+            "Reset must maximize the window: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "Reset must not send an InnerSize (it un-maximizes): {commands:?}"
+        );
+        // The settings themselves still reset to defaults.
+        assert_eq!(app.settings.typography.font_face, "");
+        assert_eq!(app.compress, Settings::default().compress);
     }
 
     #[test]
