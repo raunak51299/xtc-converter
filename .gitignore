@@ -3,6 +3,12 @@
 *.xtc
 *.xtch
 *.xtcz
+*.epub
+!tests/fixtures/*.epub
+*.xtg
+*.xth
+*.zip
+/books/
 /dist/
 .superpowers/
 /parity-out/
