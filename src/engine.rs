@@ -94,6 +94,13 @@ pub struct Typography {
     pub font_size: u16,
     pub line_spacing_pct: u16,
     pub margin: u16,
+    /// Per-side margin overrides (`None` = use `margin`). The
+    /// worker sets these from the progress-bar reservation
+    /// (`progress::effective_margins`); left/right always use
+    /// `margin`. Only effective when `ignore_doc_margins` is true
+    /// (the FFI resets all four margins otherwise).
+    pub margin_top: Option<u16>,
+    pub margin_bottom: Option<u16>,
     pub alignment: i8,
     /// 100..=900 (400 = regular).
     pub font_weight: u16,
@@ -120,6 +127,8 @@ impl Default for Typography {
             font_size: 25,
             line_spacing_pct: 120,
             margin: 20,
+            margin_top: None,
+            margin_bottom: None,
             // -1 = Default (book's own alignment), NOT forced justify:
             // forced justification makes wide word-gap rivers at this
             // page width. rho.sh defaults to Align=Default too.
@@ -297,14 +306,16 @@ impl Engine {
             None => CString::new("").unwrap(),
         };
         let margin = i32::from(t.margin);
+        let margin_top = i32::from(t.margin_top.unwrap_or(t.margin));
+        let margin_bottom = i32::from(t.margin_bottom.unwrap_or(t.margin));
         unsafe {
             xtc_book_set_typography(
                 self.book,
                 face.as_ptr(),
                 i32::from(t.font_size),
                 i32::from(t.line_spacing_pct),
-                margin,
-                margin,
+                margin_top,
+                margin_bottom,
                 margin,
                 margin,
                 i32::from(t.alignment),
@@ -1056,6 +1067,27 @@ mod tests {
         assert_eq!(t.alignment, -1);
         assert_eq!(t.hyph_mode, HyphMode::Dictionary);
         assert_eq!(t.hyph_language_override, None);
+    }
+
+    #[test]
+    fn per_side_margin_overrides_change_rendering_and_reset() {
+        // Progress-bar reservation needs a bottom (or top) margin
+        // larger than the uniform margin: the override must change
+        // the render, and clearing it must reproduce uniform exactly.
+        let (mut e, _a) = open_engine(480);
+        let mut t = Typography::default();
+        t.margin = 20;
+        let uniform = render_with(&mut e, &t);
+        t.margin_bottom = Some(220);
+        let reserved_bottom = render_with(&mut e, &t);
+        assert_ne!(reserved_bottom, uniform, "bottom override must change rendering");
+        t.margin_bottom = None;
+        assert_eq!(render_with(&mut e, &t), uniform, "clearing bottom override must reset");
+        t.margin_top = Some(220);
+        let reserved_top = render_with(&mut e, &t);
+        assert_ne!(reserved_top, uniform, "top override must change rendering");
+        t.margin_top = None;
+        assert_eq!(render_with(&mut e, &t), uniform, "clearing top override must reset");
     }
 
     #[test]

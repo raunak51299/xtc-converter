@@ -13,6 +13,7 @@
 //! map back to the defaults in [`Settings::to_convert_settings`].
 
 use crate::engine::{Device, HyphMode, Typography};
+use crate::progress::ProgressSettings;
 use crate::worker::{ConvertSettings, Quality};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -77,6 +78,29 @@ pub struct Settings {
     pub compress: bool,
     pub window_width: f32,
     pub window_height: f32,
+    // Progress-bar suite (rho.sh parity), flattened from
+    // `progress::ProgressSettings`. All carry the struct-level
+    // serde default, so pre-progress settings files load with the
+    // rho defaults (bar ON) — an intentional behavior change for
+    // upgraded installs, noted in the progress-bar report.
+    pub progress_enabled: bool,
+    /// False = bottom (rho default), true = top.
+    pub progress_top_position: bool,
+    pub progress_hide_on_cover: bool,
+    pub progress_show_book_line: bool,
+    pub progress_show_chapter_marks: bool,
+    pub progress_show_chapter_progress: bool,
+    pub progress_full_width: bool,
+    pub progress_show_page_info: bool,
+    pub progress_show_book_percent: bool,
+    pub progress_show_chapter_page: bool,
+    pub progress_show_chapter_percent: bool,
+    /// 10..=20 (rho slider range; clamped when mapping).
+    pub progress_font_size: u16,
+    /// 0..=30 (top/bottom edge gap; clamped when mapping).
+    pub progress_edge_margin: u16,
+    /// 0..=30 (left/right extra inset; clamped when mapping).
+    pub progress_side_margin: u16,
     /// Custom fonts uploaded by the user (copied into the font cache).
     pub custom_fonts: Vec<CustomFont>,
 }
@@ -88,6 +112,7 @@ impl Default for Settings {
         // text stays plain-quantized), uncompressed, initial window
         // size from `main`.
         let typo = Typography::default();
+        let progress = ProgressSettings::default();
         Settings {
             device: "X4".to_string(),
             quality: "one_bit".to_string(),
@@ -113,6 +138,20 @@ impl Default for Settings {
             compress: false,
             window_width: 1100.0,
             window_height: 760.0,
+            progress_enabled: progress.enabled,
+            progress_top_position: progress.top_position,
+            progress_hide_on_cover: progress.hide_on_cover,
+            progress_show_book_line: progress.show_book_line,
+            progress_show_chapter_marks: progress.show_chapter_marks,
+            progress_show_chapter_progress: progress.show_chapter_progress,
+            progress_full_width: progress.full_width,
+            progress_show_page_info: progress.show_page_info,
+            progress_show_book_percent: progress.show_book_percent,
+            progress_show_chapter_page: progress.show_chapter_page,
+            progress_show_chapter_percent: progress.show_chapter_percent,
+            progress_font_size: progress.font_size,
+            progress_edge_margin: progress.edge_margin,
+            progress_side_margin: progress.side_margin,
             custom_fonts: Vec::new(),
         }
     }
@@ -304,6 +343,22 @@ impl Settings {
             },
             title_override: None,
             author_override: None,
+            progress: ProgressSettings {
+                enabled: self.progress_enabled,
+                top_position: self.progress_top_position,
+                hide_on_cover: self.progress_hide_on_cover,
+                show_book_line: self.progress_show_book_line,
+                show_chapter_marks: self.progress_show_chapter_marks,
+                show_chapter_progress: self.progress_show_chapter_progress,
+                full_width: self.progress_full_width,
+                show_page_info: self.progress_show_page_info,
+                show_book_percent: self.progress_show_book_percent,
+                show_chapter_page: self.progress_show_chapter_page,
+                show_chapter_percent: self.progress_show_chapter_percent,
+                font_size: self.progress_font_size.clamp(10, 20),
+                edge_margin: self.progress_edge_margin.min(30),
+                side_margin: self.progress_side_margin.min(30),
+            },
         }
     }
 }
@@ -472,5 +527,58 @@ mod tests {
         assert_eq!(Settings::load_from(&path), s);
         // Missing/corrupt files fall back to defaults.
         assert_eq!(Settings::load_from(&dir.path().join("nope.json")), Settings::default());
+    }
+
+    #[test]
+    fn progress_defaults_from_old_file_and_roundtrip() {
+        // Old-format file (no progress fields): rho defaults ON.
+        let s: Settings = serde_json::from_str(r#"{"font_size":20}"#).unwrap();
+        assert!(s.progress_enabled);
+        assert!(!s.progress_top_position);
+        assert!(s.progress_hide_on_cover);
+        assert!(s.progress_show_book_line);
+        assert!(s.progress_show_chapter_marks);
+        assert!(!s.progress_show_chapter_progress);
+        assert!(!s.progress_full_width);
+        assert!(s.progress_show_page_info);
+        assert!(s.progress_show_book_percent);
+        assert!(s.progress_show_chapter_page);
+        assert!(!s.progress_show_chapter_percent);
+        assert_eq!(s.progress_font_size, 14);
+        assert_eq!(s.progress_edge_margin, 0);
+        assert_eq!(s.progress_side_margin, 0);
+        let cs = s.to_convert_settings();
+        assert!(cs.progress.enabled);
+        assert_eq!(cs.progress.font_size, 14);
+
+        // Changed values roundtrip and map (clamped to panel ranges).
+        let mut s = Settings::default();
+        s.progress_enabled = false;
+        s.progress_top_position = true;
+        s.progress_hide_on_cover = false;
+        s.progress_show_book_line = false;
+        s.progress_show_chapter_marks = false;
+        s.progress_show_chapter_progress = true;
+        s.progress_full_width = true;
+        s.progress_show_page_info = false;
+        s.progress_show_book_percent = false;
+        s.progress_show_chapter_page = false;
+        s.progress_show_chapter_percent = true;
+        s.progress_font_size = 99;
+        s.progress_edge_margin = 99;
+        s.progress_side_margin = 99;
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        let cs = back.to_convert_settings();
+        assert!(!cs.progress.enabled);
+        assert!(cs.progress.top_position);
+        assert!(!cs.progress.hide_on_cover);
+        assert!(cs.progress.show_chapter_progress);
+        assert!(cs.progress.full_width);
+        assert!(cs.progress.show_chapter_percent);
+        assert_eq!(cs.progress.font_size, 20);
+        assert_eq!(cs.progress.edge_margin, 30);
+        assert_eq!(cs.progress.side_margin, 30);
     }
 }

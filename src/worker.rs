@@ -39,7 +39,7 @@
 //! idle `Cancel` emit nothing.
 
 use crate::assets::Assets;
-use crate::engine::{BookMetadata, Device, Engine, Rect, Typography};
+use crate::engine::{BookMetadata, Device, Engine, Rect, TocEntry, Typography};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -94,6 +94,10 @@ pub struct ConvertSettings {
     pub dither_strength: f32,
     pub title_override: Option<String>,
     pub author_override: Option<String>,
+    /// Progress-bar furniture/settings (rho parity). Defaults ON
+    /// at the bottom with the book line, chapter marks and page
+    /// texts (see `progress::ProgressSettings::default`).
+    pub progress: crate::progress::ProgressSettings,
 }
 
 impl Default for ConvertSettings {
@@ -114,6 +118,7 @@ impl Default for ConvertSettings {
             dither_strength: 1.0,
             title_override: None,
             author_override: None,
+            progress: crate::progress::ProgressSettings::default(),
         }
     }
 }
@@ -196,6 +201,45 @@ fn resolve_hyph_language(typo: &mut Typography, book_language: &str) {
         }
         HyphMode::Off => {}
     }
+}
+
+/// All TOC start pages (0-based), flattened in document order —
+/// rho `getChapterPositions` chapter-tick positions use every
+/// entry, nested included.
+fn chapter_starts0(toc: &[TocEntry]) -> Vec<usize> {
+    toc.iter().map(|e| e.start_page as usize).collect()
+}
+
+/// `(start0, end0 inclusive)` span of the top-level (depth-0)
+/// chapter containing `page0`, or `None` when the page precedes the
+/// first top-level chapter (or the TOC is empty). Mirrors rho
+/// `getChapterInfoForPage`'s top-level selection; the span ends the
+/// page before the next top-level chapter (or at the last page).
+fn chapter_span_for_page(
+    toc: &[TocEntry],
+    page0: usize,
+    total: usize,
+) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let mut current: Option<usize> = None;
+    for entry in toc.iter().filter(|e| e.depth == 0) {
+        let start = entry.start_page as usize;
+        if start <= page0 && current.is_none_or(|c| start > c) {
+            current = Some(start);
+        }
+    }
+    let start = current?;
+    let mut end = total - 1;
+    for entry in toc.iter().filter(|e| e.depth == 0) {
+        let next = entry.start_page as usize;
+        if next > start {
+            end = next - 1;
+            break;
+        }
+    }
+    Some((start, end.min(total - 1).max(start)))
 }
 
 /// Commands understood by the worker thread.
@@ -591,6 +635,15 @@ fn run_conversion(
     let mut typo = settings.typography.clone();
     let book_language = engine.metadata().language;
     resolve_hyph_language(&mut typo, &book_language);
+    // Progress-bar margin reservation (rho `computePageMargins`):
+    // the bar side's margin grows to bar_height + edge margin when
+    // that beats the uniform margin, so pagination leaves the bar
+    // band blank. Only effective with document margins ignored
+    // (the FFI resets all margins otherwise, like the margin slider).
+    let (margin_top, margin_bottom) =
+        crate::progress::effective_margins(typo.margin, &settings.progress);
+    typo.margin_top = Some(margin_top);
+    typo.margin_bottom = Some(margin_bottom);
     engine.set_typography(&typo);
     // Rasterization derived from the output quality (rho.sh parity,
     // verified in x4converter.rho.sh/index.html's quality handler):
@@ -637,12 +690,18 @@ fn run_conversion(
     }
 
     let meta = engine.metadata();
+    // Keep the raw 0-based TOC for the progress bar (chapter spans
+    // and tick starts); TocChapter (1-based) is for events/export.
+    let raw_toc = engine.toc();
+    let chapter_starts = chapter_starts0(&raw_toc);
+    let chapter_spans: Vec<Option<(usize, usize)>> = (0..page_count)
+        .map(|page0| chapter_span_for_page(&raw_toc, page0, page_count))
+        .collect();
     // The engine reports 0-based start pages; TocChapter is 1-based.
-    let chapters: Vec<TocChapter> = engine
-        .toc()
-        .into_iter()
+    let chapters: Vec<TocChapter> = raw_toc
+        .iter()
         .map(|e| TocChapter {
-            title: e.title,
+            title: e.title.clone(),
             start_page: e.start_page.saturating_add(1),
             depth: e.depth,
         })
@@ -708,33 +767,14 @@ fn run_conversion(
             return;
         }
 
-        // Image rects are in unrotated page coordinates; fetch them
-        // before any rotation and map them if we rotate below.
+        // Image rects are in unrotated page coordinates; dithering
+        // below runs in those coordinates (rho dithers before its
+        // finalize rotation too), so no rect mapping is needed.
         let rects: Vec<Rect> = if settings.dither {
-            let rects = engine.image_rects(index);
-            if settings.orientation == 2 {
-                rects
-                    .iter()
-                    .map(|r| Rect {
-                        x: width as i32 - r.x - r.w,
-                        y: height as i32 - r.y - r.h,
-                        w: r.w,
-                        h: r.h,
-                    })
-                    .collect()
-            } else {
-                rects
-            }
+            engine.image_rects(index)
         } else {
             Vec::new()
         };
-
-        // Orientation 180°: rotate the rendered buffer (portrait
-        // dims unchanged). Done before dithering so the dither
-        // direction matches the displayed orientation.
-        if settings.orientation == 2 {
-            rotate_180(&mut gray);
-        }
 
         if settings.dither && !rects.is_empty() {
             // Image areas only (incl. the generated cover page, whose
@@ -764,6 +804,27 @@ fn run_conversion(
         // preview decodes the encoded bytes, so it follows for free.
         if settings.negative {
             invert_gray(&mut gray);
+        }
+
+        // Progress bar (rho finalize order: negative -> progress ->
+        // rotation -> encode). Drawn on the already-inverted buffer
+        // with swapped colors via `negative`; skipped on the cover
+        // when hide-on-cover is set (handled inside draw_progress).
+        // `width`/`height` are the effective (possibly landscape)
+        // page dims, so the bar spans the actual page.
+        let bar_info = crate::progress::PageBarInfo {
+            index0: index,
+            total: page_count,
+            chapter: chapter_spans.get(index).copied().flatten(),
+            chapter_starts: &chapter_starts,
+            negative: settings.negative,
+        };
+        crate::progress::draw_progress(&mut gray, width, height, &settings.progress, &bar_info);
+
+        // Orientation 180°: rotate after drawing (rho rotates the
+        // finished canvas), portrait dims unchanged.
+        if settings.orientation == 2 {
+            rotate_180(&mut gray);
         }
 
         let data = match settings.quality {
@@ -1500,6 +1561,97 @@ mod tests {
         };
         resolve_hyph_language(&mut t, "fr");
         assert_eq!(t.hyph_language_override.as_deref(), Some("de"));
+    }
+
+    #[test]
+    fn chapter_span_uses_top_level_chapter() {
+        use crate::engine::TocEntry;
+        let entry = |start_page: u16, depth: u8| TocEntry {
+            title: format!("s{start_page}d{depth}"),
+            start_page,
+            depth,
+        };
+        // Part One (0) with sections at 2 and 5, Part Two at 9.
+        let toc = vec![entry(0, 0), entry(2, 1), entry(5, 1), entry(9, 0)];
+        assert_eq!(chapter_span_for_page(&toc, 0, 12), Some((0, 8)));
+        assert_eq!(chapter_span_for_page(&toc, 5, 12), Some((0, 8)), "top-level span, not subchapter");
+        assert_eq!(chapter_span_for_page(&toc, 8, 12), Some((0, 8)));
+        assert_eq!(chapter_span_for_page(&toc, 9, 12), Some((9, 11)));
+        assert_eq!(chapter_span_for_page(&toc, 11, 12), Some((9, 11)));
+        assert_eq!(chapter_starts0(&toc), vec![0, 2, 5, 9], "ticks flatten all entries");
+        // Before the first top-level chapter / empty TOC: no span.
+        let toc2 = vec![entry(3, 0), entry(9, 0)];
+        assert_eq!(chapter_span_for_page(&toc2, 1, 12), None);
+        assert_eq!(chapter_span_for_page(&toc2, 3, 12), Some((3, 8)));
+        assert_eq!(chapter_span_for_page(&[], 0, 12), None);
+        assert_eq!(chapter_starts0(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn progress_bar_on_draws_bar_reserves_margin_and_hides_on_cover() {
+        // End-to-end: defaults ON (hide-on-cover, bottom, 28px bar
+        // reserved over the 20px margin) vs OFF. Page 80 height;
+        // band rows are 772..800, center line row 786 (defaults).
+        fn run_all(settings: ConvertSettings) -> Vec<Vec<u8>> {
+            let w = WorkerHandle::spawn();
+            w.send(Command::Apply(settings));
+            w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+            let events = collect_until_done(&w, Duration::from_secs(60));
+            page_datas(&events).into_iter().cloned().collect()
+        }
+        fn decode(data: &[u8]) -> Vec<u8> {
+            xtc_core::decode::decode_page(data).unwrap().pixels
+        }
+        fn longest_dark_run(pixels: &[u8], width: usize, y: usize) -> usize {
+            let (mut best, mut cur) = (0usize, 0usize);
+            for x in 0..width {
+                if pixels[y * width + x] < 128 {
+                    cur += 1;
+                    best = best.max(cur);
+                } else {
+                    cur = 0;
+                }
+            }
+            best
+        }
+
+        let on_pages = run_all(ConvertSettings::default());
+        let mut off_settings = ConvertSettings::default();
+        off_settings.progress.enabled = false;
+        let off_pages = run_all(off_settings);
+        assert!(!on_pages.is_empty() && !off_pages.is_empty());
+        // Reserved bottom margin can only keep or increase pages.
+        assert!(
+            on_pages.len() >= off_pages.len(),
+            "progress ON pages {} must be >= OFF {} (reserved margin)",
+            on_pages.len(),
+            off_pages.len()
+        );
+
+        // Later text page (index 2 when present): ON draws the book
+        // line as a long continuous dark run on the center row;
+        // OFF has no such run in the reserved band rows.
+        let idx = if on_pages.len() > 2 { 2 } else { on_pages.len() - 1 };
+        let on_img = decode(&on_pages[idx]);
+        let on_run = longest_dark_run(&on_img, 480, 786);
+        assert!(on_run > 150, "progress line run on page {} must be long, got {on_run}", idx + 1);
+        let off_idx = idx.min(off_pages.len() - 1);
+        let off_img = decode(&off_pages[off_idx]);
+        let off_run = longest_dark_run(&off_img, 480, 786);
+        assert!(off_run < 50, "no progress line when OFF, got run {off_run}");
+
+        // Page 0 (cover) with hide-on-cover: no continuous bar line.
+        let cover = decode(&on_pages[0]);
+        let cover_run = longest_dark_run(&cover, 480, 786);
+        assert!(cover_run < 150, "cover page must have no bar line, got run {cover_run}");
+        eprintln!(
+            "PROGRESS pages_on={} pages_off={} later_run_on={} later_run_off={} cover_run={}",
+            on_pages.len(),
+            off_pages.len(),
+            on_run,
+            off_run,
+            cover_run
+        );
     }
 
     #[test]
