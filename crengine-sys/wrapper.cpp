@@ -245,9 +245,19 @@ void copyUtf8(const lString32& s, char* dst, int cap) {
 // Rects are later mapped to page pixels with
 // LVDocView::docToWindowPoint.
 struct ImageRectCollector : public ldomNodeCallback {
+    // Hard bound on raw rects collected from one page. ldomXRange::
+    // forEach cannot be aborted mid-walk (onElement's bool only stops
+    // recursion into the current node's children), so once full we
+    // return false to prune descent and skip all further getRect /
+    // push work; the caller dedups the bounded set and truncates to
+    // its output buffer. Normal pages have tens of images at most.
+    static constexpr size_t kMaxRects = 2048;
     std::vector<lvRect> rects;
     void onText(ldomXRange*) override {}
     bool onElement(ldomXPointerEx* ptr) override {
+        if (rects.size() >= kMaxRects) {
+            return false;
+        }
         if (!ptr) {
             return true;
         }
@@ -263,7 +273,7 @@ struct ImageRectCollector : public ldomNodeCallback {
                 node->getAbsRect(rc);
                 ok = rc.width() > 0 && rc.height() > 0;
             }
-            if (ok) {
+            if (ok && rects.size() < kMaxRects) {
                 rects.push_back(rc);
             }
         }
@@ -271,9 +281,16 @@ struct ImageRectCollector : public ldomNodeCallback {
     }
 };
 
+// Hard recursion-depth cap for the TOC walk: a hostile EPUB can nest
+// LVTocItem children arbitrarily deep, and unbounded recursion here
+// would overflow the stack. Normal books nest a handful of levels.
+constexpr int kMaxTocDepth = 64;
+
 void collectToc(LVTocItem* item, bool show_cover,
-                std::vector<std::tuple<std::string, int, int>>& out) {
-    if (!item) {
+                std::vector<std::tuple<std::string, int, int>>& out,
+                size_t capacity, int recursion_depth = 0) {
+    if (!item || capacity == 0 || out.size() >= capacity ||
+        recursion_depth > kMaxTocDepth) {
         return;
     }
     if (item->getLevel() > 0) {
@@ -288,7 +305,11 @@ void collectToc(LVTocItem* item, bool show_cover,
         out.emplace_back(name, page, depth);
     }
     for (int i = 0; i < item->getChildCount(); i++) {
-        collectToc(item->getChild(i), show_cover, out);
+        if (out.size() >= capacity || recursion_depth >= kMaxTocDepth) {
+            break;
+        }
+        collectToc(item->getChild(i), show_cover, out, capacity,
+                   recursion_depth + 1);
     }
 }
 
@@ -297,6 +318,7 @@ void collectToc(LVTocItem* item, bool show_cover,
 extern "C" {
 
 XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* hyph_dir) {
+    try {
     if (!epub_path || !epub_path[0]) {
         return nullptr;
     }
@@ -349,9 +371,13 @@ XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* 
     // any render.
     view->setStyleSheet(makeViewStylesheet(b->initial_align_macro));
     return reinterpret_cast<XtcBook*>(b);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void xtc_book_close(XtcBook* book) {
+    try {
     if (!book) {
         return;
     }
@@ -362,9 +388,12 @@ void xtc_book_close(XtcBook* book) {
         delete b->view;
     }
     delete b;
+    } catch (...) {
+    }
 }
 
 void xtc_book_set_screen(XtcBook* book, int width, int height, int dpi) {
+    try {
     if (!book) {
         return;
     }
@@ -385,6 +414,8 @@ void xtc_book_set_screen(XtcBook* book, int width, int height, int dpi) {
         applyProps(b->view, props);
     }
     b->last_page.clear();
+    } catch (...) {
+    }
 }
 
 void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size,
@@ -393,6 +424,7 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
                              const char* hyph_language, int hyph_mode,
                              int font_weight, int word_spacing_pct,
                              int ignore_doc_margins) {
+    try {
     if (!book) {
         return;
     }
@@ -563,9 +595,12 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
         b->view->setStyleSheet(makeViewStylesheet(align_value));
     }
     b->last_page.clear();
+    } catch (...) {
+    }
 }
 
 void xtc_book_set_rendering(XtcBook* book, int font_antialiasing, int font_hinting) {
+    try {
     if (!book) {
         return;
     }
@@ -589,27 +624,38 @@ void xtc_book_set_rendering(XtcBook* book, int font_antialiasing, int font_hinti
     }
     applyProps(b->view, props);
     b->last_page.clear();
+    } catch (...) {
+    }
 }
 
 int xtc_book_paginate(XtcBook* book) {
+    try {
     if (!book) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     int n = ensurePaginated(impl(book));
     return n > 0 ? 0 : -1;
+    } catch (...) {
+        return -1;
+    }
 }
 
 int xtc_book_page_count(XtcBook* book) {
+    try {
     if (!book) {
         return 0;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     return ensurePaginated(impl(book));
+    } catch (...) {
+        return 0;
+    }
 }
 
 const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
                                           int* out_width, int* out_height) {
+    try {
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
     if (!book) {
@@ -669,9 +715,15 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
     if (out_width) *out_width = dw;
     if (out_height) *out_height = dh;
     return b->last_page.data();
+    } catch (...) {
+        if (out_width) *out_width = 0;
+        if (out_height) *out_height = 0;
+        return nullptr;
+    }
 }
 
 int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity) {
+    try {
     if (!book || capacity <= 0) {
         return 0;
     }
@@ -746,10 +798,14 @@ int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capaci
         out[i] = found[(size_t)i];
     }
     return n;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages,
                  unsigned char* depths, int capacity) {
+    try {
     if (!book || capacity <= 0) {
         return 0;
     }
@@ -765,7 +821,7 @@ int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages
     }
     b->view->updatePageNumbers(toc);
     std::vector<std::tuple<std::string, int, int>> entries;
-    collectToc(toc, b->view->getShowCover(), entries);
+    collectToc(toc, b->view->getShowCover(), entries, (size_t)capacity);
     int n = (int)std::min(entries.size(), (size_t)capacity);
     for (int i = 0; i < n; i++) {
         const std::string& name = std::get<0>(entries[(size_t)i]);
@@ -787,10 +843,14 @@ int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages
         }
     }
     return n;
+    } catch (...) {
+        return 0;
+    }
 }
 
 void xtc_book_metadata(XtcBook* book, char* title, int title_cap,
                        char* author, int author_cap, char* language, int lang_cap) {
+    try {
     // Always NUL-terminate provided buffers.
     copyUtf8(lString32(), title, title_cap);
     copyUtf8(lString32(), author, author_cap);
@@ -806,6 +866,11 @@ void xtc_book_metadata(XtcBook* book, char* title, int title_cap,
     copyUtf8(b->view->getTitle(), title, title_cap);
     copyUtf8(b->view->getAuthors(), author, author_cap);
     copyUtf8(b->view->getLanguage(), language, lang_cap);
+    } catch (...) {
+        if (title && title_cap > 0) title[0] = '\0';
+        if (author && author_cap > 0) author[0] = '\0';
+        if (language && lang_cap > 0) language[0] = '\0';
+    }
 }
 
 } // extern "C"

@@ -258,6 +258,7 @@ impl Engine {
     /// Fails (rather than panicking) when the file cannot be opened as a
     /// document by crengine.
     pub fn open(epub: &Path, assets: &Assets) -> Result<Engine> {
+        validate_epub_archive(epub)?;
         let epub_c = c_string_path(epub)?;
         let font_c = c_string_path(&assets.font_dir)?;
         let hyph_c = c_string_path(&assets.hyph_dir)?;
@@ -466,6 +467,106 @@ impl Drop for Engine {
             self.book = ptr::null_mut();
         }
     }
+}
+
+/// Hostile-EPUB containment limits for the preflight in
+/// [`validate_epub_archive`]. Generous-but-bounded: a legit large
+/// illustrated EPUB is far below all three.
+const MAX_EPUB_ENTRIES: usize = 20_000;
+const MAX_EPUB_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EPUB_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Preflight `epub` against [`MAX_EPUB_ENTRIES`] /
+/// [`MAX_EPUB_ENTRY_BYTES`] / [`MAX_EPUB_TOTAL_BYTES`].
+fn validate_epub_archive(epub: &Path) -> Result<()> {
+    validate_epub_archive_with_limits(
+        epub,
+        MAX_EPUB_ENTRIES,
+        MAX_EPUB_ENTRY_BYTES,
+        MAX_EPUB_TOTAL_BYTES,
+    )
+}
+
+/// Stream-count the EPUB zip, discarding decompressed bytes but
+/// counting their actual length (central-directory sizes are never
+/// trusted alone). Entry/total counts are enforced as they are
+/// observed, so a zip-bomb is rejected without allocating its
+/// decompressed size.
+///
+/// Fail-open policy: if the `zip` crate cannot parse the archive at
+/// all, or an entry errors mid-read (unsupported method/encryption),
+/// this returns `Ok` and crengine handles/fails the file exactly as
+/// before -- unless a cap was already breached before the error, in
+/// which case the breach `Err` below has already fired.
+fn validate_epub_archive_with_limits(
+    epub: &Path,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(epub) {
+        Ok(f) => f,
+        // Missing/unreadable file: crengine produces its usual error.
+        Err(_) => return Ok(()),
+    };
+    let mut archive = match zip::ZipArchive::new(file) {
+        Ok(a) => a,
+        // Not a zip the crate can parse: fail open (above).
+        Err(_) => return Ok(()),
+    };
+    if archive.len() > max_entries {
+        anyhow::bail!(
+            "EPUB rejected: {} entries exceeds limit of {max_entries} ({})",
+            archive.len(),
+            epub.display()
+        );
+    }
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    for index in 0..archive.len() {
+        // Defensive mirror of the `len()` check above.
+        if index + 1 > max_entries {
+            anyhow::bail!(
+                "EPUB rejected: entry count exceeds limit of {max_entries} ({})",
+                epub.display()
+            );
+        }
+        let mut entry = match archive.by_index(index) {
+            Ok(e) => e,
+            // Entry-level error before any breach: fail open.
+            Err(_) => return Ok(()),
+        };
+        let mut entry_bytes: u64 = 0;
+        loop {
+            match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    entry_bytes = entry_bytes.saturating_add(n as u64);
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    if entry_bytes > max_entry_bytes {
+                        anyhow::bail!(
+                            "EPUB rejected: entry {} decompresses to {entry_bytes} bytes, \
+                             exceeding per-entry limit of {max_entry_bytes} ({})",
+                            entry.name(),
+                            epub.display()
+                        );
+                    }
+                    if total_bytes > max_total_bytes {
+                        anyhow::bail!(
+                            "EPUB rejected: total decompressed size {total_bytes} bytes \
+                             exceeds limit of {max_total_bytes} ({})",
+                            epub.display()
+                        );
+                    }
+                }
+                // Mid-read error before any breach: fail open.
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Path to `CString`; non-UTF-8 paths are converted lossily, an interior
@@ -1097,5 +1198,69 @@ mod tests {
         std::fs::write(&bad, b"not an epub").unwrap();
         let assets = Assets::prepare().unwrap();
         assert!(Engine::open(&bad, &assets).is_err());
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn preflight_rejects_entry_count_breach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.epub");
+        write_test_zip(&path, &[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        assert!(
+            validate_epub_archive_with_limits(&path, 2, 1024, 1024).is_err(),
+            "3 entries with max_entries=2 must be rejected"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_per_entry_breach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big-entry.epub");
+        write_test_zip(&path, &[("big.txt", b"0123456789abcdef")]);
+        assert!(
+            validate_epub_archive_with_limits(&path, 100, 8, 1024).is_err(),
+            "16-byte entry with max_entry=8 must be rejected"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_total_breach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big-total.epub");
+        // Each entry is within the per-entry cap, together over total.
+        write_test_zip(&path, &[("a.txt", b"01234567"), ("b.txt", b"01234567")]);
+        assert!(
+            validate_epub_archive_with_limits(&path, 100, 100, 12).is_err(),
+            "16 total bytes with max_total=12 must be rejected"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_normal_small_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.epub");
+        write_test_zip(&path, &[("a.txt", b"hello")]);
+        assert!(validate_epub_archive_with_limits(&path, 100, 1024, 1024).is_ok());
+    }
+
+    #[test]
+    fn preflight_non_zip_fails_open_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-zip.epub");
+        std::fs::write(&path, b"not an epub").unwrap();
+        // Fail-open: crengine produces its usual error for non-zips.
+        assert!(validate_epub_archive_with_limits(&path, 100, 1024, 1024).is_ok());
     }
 }
