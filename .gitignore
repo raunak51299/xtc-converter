@@ -5,3 +5,4 @@
 *.xtcz
 /dist/
 .superpowers/
+/parity-out/
