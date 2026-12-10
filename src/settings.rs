@@ -457,6 +457,19 @@ mod tests {
         assert_eq!(cs.typography.alignment, -1);
         assert_eq!(cs.typography.hyph_mode, HyphMode::Dictionary);
         assert_eq!(cs.dither_strength, 0.7);
+        // Progress-bar suite defaults (rho): ON at the bottom with
+        // book line, chapter marks, page info, book %, chapter page.
+        assert_eq!(cs.progress, ProgressSettings::default());
+        assert!(cs.progress.enabled);
+        assert!(!cs.progress.top_position);
+        assert!(cs.progress.hide_on_cover);
+        assert!(cs.progress.show_book_line && cs.progress.show_chapter_marks);
+        assert!(!cs.progress.show_chapter_progress && !cs.progress.full_width);
+        assert!(cs.progress.show_page_info && cs.progress.show_book_percent);
+        assert!(cs.progress.show_chapter_page && !cs.progress.show_chapter_percent);
+        assert_eq!(cs.progress.font_size, 14);
+        assert_eq!(cs.progress.edge_margin, 0);
+        assert_eq!(cs.progress.side_margin, 0);
         // JSON roundtrip at the new defaults.
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

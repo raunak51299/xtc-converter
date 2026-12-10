@@ -1249,6 +1249,76 @@ impl App {
                         self.mark_persist_dirty();
                     }
 
+                    ui.separator();
+
+                    // ---- Progress Bar group (rho.sh parity) ----
+                    // Grouping/labels mirror rho's Progress Bar
+                    // section. Every change marks dirty (the bar is
+                    // drawn per page and reserving its margin
+                    // repaginates). Sub-controls are greyed out
+                    // while Enabled is off.
+                    ui.label(egui::RichText::new("Progress Bar").strong());
+                    let before_progress = self.settings.progress.clone();
+                    ui.checkbox(&mut self.settings.progress.enabled, "Enabled");
+                    let progress_enabled = self.settings.progress.enabled;
+                    let progress = &mut self.settings.progress;
+                    ui.add_enabled_ui(progress_enabled, |ui| {
+                        let shown = if progress.top_position { "Top" } else { "Bottom" };
+                        egui::ComboBox::from_label("Position")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut progress.top_position, false, "Bottom");
+                                ui.selectable_value(&mut progress.top_position, true, "Top");
+                            });
+                        ui.checkbox(
+                            &mut progress.hide_on_cover,
+                            "Full-bleed cover (no bar/margins)",
+                        );
+                        ui.label("Progress Line");
+                        ui.checkbox(&mut progress.show_book_line, "Book");
+                        ui.checkbox(&mut progress.show_chapter_marks, "Chapter Marks");
+                        ui.checkbox(&mut progress.show_chapter_progress, "Chapter");
+                        ui.checkbox(&mut progress.full_width, "Full Width");
+                        ui.label("Text");
+                        ui.checkbox(&mut progress.show_page_info, "Page (X/Y)");
+                        ui.checkbox(&mut progress.show_book_percent, "Book %");
+                        ui.checkbox(&mut progress.show_chapter_page, "Chapter (X/Y)");
+                        ui.checkbox(&mut progress.show_chapter_percent, "Chapter %");
+                        let mut font_size = f32::from(progress.font_size);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut font_size, 10.0..=20.0)
+                                    .text("Font Size"),
+                            )
+                            .changed()
+                        {
+                            progress.font_size = font_size.round() as u16;
+                        }
+                        let mut edge_margin = f32::from(progress.edge_margin);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut edge_margin, 0.0..=30.0)
+                                    .text("Edge Margin (top/bottom)"),
+                            )
+                            .changed()
+                        {
+                            progress.edge_margin = edge_margin.round() as u16;
+                        }
+                        let mut side_margin = f32::from(progress.side_margin);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut side_margin, 0.0..=30.0)
+                                    .text("Side Margin (left/right)"),
+                            )
+                            .changed()
+                        {
+                            progress.side_margin = side_margin.round() as u16;
+                        }
+                    });
+                    if self.settings.progress != before_progress {
+                        self.mark_dirty();
+                    }
+
                     if ui.button("Reset settings").clicked() {
                         self.reset_settings(ui.ctx());
                     }
@@ -1641,6 +1711,20 @@ mod tests {
         app.settings.negative = true;
         app.settings.dither = true;
         app.settings.dither_strength = 0.25;
+        app.settings.progress.enabled = false;
+        app.settings.progress.top_position = true;
+        app.settings.progress.hide_on_cover = false;
+        app.settings.progress.show_book_line = false;
+        app.settings.progress.show_chapter_marks = false;
+        app.settings.progress.show_chapter_progress = true;
+        app.settings.progress.full_width = true;
+        app.settings.progress.show_page_info = false;
+        app.settings.progress.show_book_percent = false;
+        app.settings.progress.show_chapter_page = false;
+        app.settings.progress.show_chapter_percent = true;
+        app.settings.progress.font_size = 18;
+        app.settings.progress.edge_margin = 7;
+        app.settings.progress.side_margin = 9;
         app.compress = true;
         app.window_size = [900.0, 640.0];
 
@@ -1662,6 +1746,20 @@ mod tests {
         assert!(s.negative);
         assert!(s.dither);
         assert_eq!(s.dither_strength, 0.25);
+        assert!(!s.progress_enabled);
+        assert!(s.progress_top_position);
+        assert!(!s.progress_hide_on_cover);
+        assert!(!s.progress_show_book_line);
+        assert!(!s.progress_show_chapter_marks);
+        assert!(s.progress_show_chapter_progress);
+        assert!(s.progress_full_width);
+        assert!(!s.progress_show_page_info);
+        assert!(!s.progress_show_book_percent);
+        assert!(!s.progress_show_chapter_page);
+        assert!(s.progress_show_chapter_percent);
+        assert_eq!(s.progress_font_size, 18);
+        assert_eq!(s.progress_edge_margin, 7);
+        assert_eq!(s.progress_side_margin, 9);
         assert!(s.compress);
         assert_eq!(s.window_width, 900.0);
         assert_eq!(s.window_height, 640.0);
@@ -1674,6 +1772,7 @@ mod tests {
         assert_eq!(back.typography.font_weight, 700);
         assert_eq!(back.orientation, 1);
         assert!(back.negative);
+        assert_eq!(back.progress, app.settings.progress);
     }
 
     #[test]

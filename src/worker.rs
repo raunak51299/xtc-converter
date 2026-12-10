@@ -1655,6 +1655,154 @@ mod tests {
     }
 
     #[test]
+    fn progress_footer_on_real_book_writes_band_png() {
+        // Env-gated readability check (XTC_TEST_PROGRESS_EPUB=<path>):
+        // convert a real book with progress defaults ON (and OFF for
+        // the page-count delta), then write page 20's bottom band
+        // (and the full page) as grayscale PNGs under
+        // parity-out/readability/ for eyeball comparison with
+        // rho.sh's footer format ("20/<total> ... <pct>%").
+        let Ok(epub) = std::env::var("XTC_TEST_PROGRESS_EPUB") else {
+            return;
+        };
+        fn run_book(epub: &str, settings: ConvertSettings) -> (Vec<Vec<u8>>, Vec<TocChapter>) {
+            let w = WorkerHandle::spawn();
+            w.send(Command::Apply(settings));
+            w.send(Command::Open(PathBuf::from(epub)));
+            let events = collect_until_done(&w, Duration::from_secs(300));
+            let toc = events.iter().find_map(|e| match e {
+                Event::Opened { toc, .. } => Some(toc.clone()),
+                _ => None,
+            });
+            (
+                page_datas(&events).into_iter().cloned().collect(),
+                toc.expect("run must emit Opened"),
+            )
+        }
+        // Minimal stored-block PNG writer (grayscale, 8-bit) so the
+        // check needs no extra dependency.
+        fn write_png_gray(path: &std::path::Path, width: usize, pixels: &[u8]) {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = 0xffff_ffffu32;
+                for &b in bytes {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                crc ^ 0xffff_ffff
+            }
+            fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let mut crc_data = kind.to_vec();
+                crc_data.extend_from_slice(data);
+                out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+            }
+            let height = pixels.len() / width;
+            let mut raw: Vec<u8> = Vec::with_capacity((width + 1) * height);
+            for row in pixels.chunks_exact(width) {
+                raw.push(0);
+                raw.extend_from_slice(row);
+            }
+            // Adler-32 of the raw scanlines (mod 65521).
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in &raw {
+                a = (a + u32::from(byte)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+            let adler = (b << 16) | a;
+            let mut zlib: Vec<u8> = vec![0x78, 0x01];
+            let mut blocks = raw.chunks(65_535).peekable();
+            loop {
+                let block = blocks.next().unwrap_or(&[]);
+                let last = blocks.peek().is_none();
+                zlib.push(if last { 1 } else { 0 });
+                #[allow(clippy::cast_possible_truncation)]
+                let len = block.len() as u16;
+                zlib.extend_from_slice(&len.to_le_bytes());
+                zlib.extend_from_slice(&(!len).to_le_bytes());
+                zlib.extend_from_slice(block);
+                if last {
+                    break;
+                }
+            }
+            zlib.extend_from_slice(&adler.to_be_bytes());
+            let mut png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            let mut ihdr: Vec<u8> = Vec::new();
+            ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+            ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+            ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+            chunk(&mut png, b"IHDR", &ihdr);
+            chunk(&mut png, b"IDAT", &zlib);
+            chunk(&mut png, b"IEND", &[]);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &png).unwrap();
+        }
+
+        let (on_pages, toc) = run_book(&epub, ConvertSettings::default());
+        let mut off_settings = ConvertSettings::default();
+        off_settings.progress.enabled = false;
+        let (off_pages, _) = run_book(&epub, off_settings);
+        assert!(on_pages.len() > 20, "book must have >20 pages, got {}", on_pages.len());
+        assert!(
+            on_pages.len() >= off_pages.len(),
+            "reserved progress margin must not shrink pagination: on={} off={}",
+            on_pages.len(),
+            off_pages.len()
+        );
+        let total = on_pages.len();
+        let img = xtc_core::decode::decode_page(&on_pages[19]).unwrap();
+        assert_eq!((img.width, img.height), (480, 800));
+        let width = img.width as usize;
+        let band_dark: usize = img.pixels[772 * width..]
+            .iter()
+            .filter(|&&p| p < 128)
+            .count();
+        let mut longest_run = 0usize;
+        let mut run = 0usize;
+        for x in 0..width {
+            if img.pixels[786 * width + x] < 128 {
+                run += 1;
+                longest_run = longest_run.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!(band_dark > 200, "page 20 band must contain the bar, dark={band_dark}");
+        assert!(longest_run > 150, "page 20 book line must be a long run, got {longest_run}");
+        // Expected footer texts under defaults for page 20 (index 19).
+        let raw_toc: Vec<TocEntry> = toc
+            .iter()
+            .map(|c| TocEntry {
+                title: c.title.clone(),
+                start_page: c.start_page.saturating_sub(1),
+                depth: c.depth,
+            })
+            .collect();
+        let left = chapter_span_for_page(&raw_toc, 19, total).map(|(s, e)| {
+            format!("{}/{}", 19 - s + 1, e - s + 1)
+        });
+        let right = format!("20/{total}  {}%", (20.0 / total as f32 * 100.0).round() as i64);
+        eprintln!(
+            "PROGRESS_BOOK pages_on={} pages_off={} band_dark={} line_run={} left_expected={left:?} right_expected={right:?} toc_len={}",
+            on_pages.len(),
+            off_pages.len(),
+            band_dark,
+            longest_run,
+            toc.len()
+        );
+        let dir = std::path::Path::new("parity-out/readability");
+        write_png_gray(&dir.join("animal-farm-p20-bottom.png"), width, &img.pixels[772 * width..]);
+        write_png_gray(&dir.join("animal-farm-p20-full.png"), width, &img.pixels);
+    }
+
+    #[test]
     fn superseded_open_aborts_before_streaming_complete_set() {
         // Regression (final review I1b): a newer queued Open supersedes
         // the run ahead of it in the FIFO. The superseded run must abort
