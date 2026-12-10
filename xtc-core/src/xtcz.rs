@@ -4,6 +4,10 @@ use std::fmt;
 pub const XTCZ_MAGIC: [u8; 4] = *b"XTZ4";
 /// Uncompressed block size used by the XTCZ framing.
 pub const BLOCK_SIZE: usize = 4096;
+/// Maximum accepted uncompressed size (256 MiB). The largest legitimate
+/// XTC file is ~110 MB, so this leaves generous headroom while bounding
+/// allocations driven by an untrusted header.
+pub const MAX_XTC_SIZE: usize = 256 * 1024 * 1024;
 
 /// Errors returned by [`unwrap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +18,12 @@ pub enum XtczError {
     Truncated,
     /// An LZ4 block could not be decompressed.
     Lz4,
+    /// The declared total size exceeds [`MAX_XTC_SIZE`].
+    TooLarge,
+    /// The declared block size is not [`BLOCK_SIZE`].
+    BadBlockSize,
+    /// Extra bytes follow the last block.
+    TrailingData,
 }
 
 impl fmt::Display for XtczError {
@@ -22,6 +32,9 @@ impl fmt::Display for XtczError {
             XtczError::BadMagic => write!(f, "not an XTCZ file (no XTZ4 header)"),
             XtczError::Truncated => write!(f, "XTCZ: truncated"),
             XtczError::Lz4 => write!(f, "XTCZ: LZ4 decompression failed"),
+            XtczError::TooLarge => write!(f, "XTCZ: declared size exceeds maximum"),
+            XtczError::BadBlockSize => write!(f, "XTCZ: bad block size"),
+            XtczError::TrailingData => write!(f, "XTCZ: trailing data after last block"),
         }
     }
 }
@@ -61,13 +74,18 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>, XtczError> {
     }
     let total = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let block_size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    if block_size == 0 {
-        return Err(XtczError::Lz4);
+    if block_size != BLOCK_SIZE {
+        return Err(XtczError::BadBlockSize);
     }
-    let mut out = vec![0u8; total];
+    if total > MAX_XTC_SIZE {
+        return Err(XtczError::TooLarge);
+    }
+    // Grow incrementally from a bounded initial capacity; never preallocate
+    // `total` bytes based on the untrusted header before any block has
+    // been validated against the actual input.
+    let mut out = Vec::with_capacity(total.min(1024 * 1024));
     let mut ip = 12usize;
-    let mut op = 0usize;
-    while op < total {
+    while out.len() < total {
         if ip + 4 > data.len() {
             return Err(XtczError::Truncated);
         }
@@ -78,22 +96,24 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>, XtczError> {
             return Err(XtczError::Truncated);
         }
         if desc >> 31 == 1 {
-            if size > total - op {
+            if size > total - out.len() {
                 return Err(XtczError::Lz4);
             }
-            out[op..op + size].copy_from_slice(&data[ip..ip + size]);
-            op += size;
+            out.extend_from_slice(&data[ip..ip + size]);
         } else {
-            let expected = block_size.min(total - op);
+            // block_size == BLOCK_SIZE (validated above), so expected <= 4096.
+            let expected = block_size.min(total - out.len());
             let decoded = lz4_flex::block::decompress(&data[ip..ip + size], expected)
                 .map_err(|_| XtczError::Lz4)?;
             if decoded.len() != expected {
                 return Err(XtczError::Lz4);
             }
-            out[op..op + expected].copy_from_slice(&decoded);
-            op += expected;
+            out.extend_from_slice(&decoded);
         }
         ip += size;
+    }
+    if ip != data.len() {
+        return Err(XtczError::TrailingData);
     }
     Ok(out)
 }
@@ -146,5 +166,37 @@ mod tests {
         assert_eq!(unwrap(b"nope"), Err(XtczError::BadMagic));
         let full = wrap(&vec![1u8; 100]);
         assert_eq!(unwrap(&full[..20]), Err(XtczError::Truncated));
+    }
+
+    #[test]
+    fn unwrap_rejects_total_above_cap() {
+        // 300 MiB declared total, 4096 block size, no blocks at all.
+        // Old code allocates 300 MiB then reports Truncated; the fix must
+        // reject up front with a distinguishable (non-Truncated) error.
+        let mut data = Vec::new();
+        data.extend_from_slice(&XTCZ_MAGIC);
+        data.extend_from_slice(&(300u32 * 1024 * 1024).to_le_bytes());
+        data.extend_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        assert_eq!(unwrap(&data), Err(XtczError::TooLarge));
+    }
+
+    #[test]
+    fn unwrap_rejects_nonstandard_block_size() {
+        // Hand-built valid raw-block file, but block_size field is 8192.
+        let payload = [9u8, 8, 7, 6];
+        let mut data = Vec::new();
+        data.extend_from_slice(&XTCZ_MAGIC);
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(&8192u32.to_le_bytes());
+        data.extend_from_slice(&(0x8000_0000u32 | payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(&payload);
+        assert_eq!(unwrap(&data), Err(XtczError::BadBlockSize));
+    }
+
+    #[test]
+    fn unwrap_rejects_trailing_bytes() {
+        let mut data = wrap(b"hello world");
+        data.push(0xFF);
+        assert_eq!(unwrap(&data), Err(XtczError::TrailingData));
     }
 }

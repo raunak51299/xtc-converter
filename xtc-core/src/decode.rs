@@ -2,6 +2,10 @@ use std::fmt;
 
 use crate::encode::PAGE_HEADER_SIZE;
 
+/// Maximum accepted pixel count (2048 x 2048). Generous for 528x792
+/// e-ink devices; bounds the pixel allocation driven by an untrusted header.
+pub const MAX_PIXELS: usize = 4_194_304;
+
 /// A decoded page image: row-major luma values, 0 (black) ..= 255 (white).
 #[derive(Debug, PartialEq)]
 pub struct GrayImage {
@@ -20,6 +24,10 @@ pub enum DecodeError {
     /// Declared dataSize disagrees with width/height, or the payload is
     /// shorter than the declared size.
     BadSize,
+    /// Width or height is zero.
+    BadDimensions,
+    /// Width * height exceeds [`MAX_PIXELS`].
+    TooLarge,
 }
 
 impl fmt::Display for DecodeError {
@@ -28,6 +36,8 @@ impl fmt::Display for DecodeError {
             DecodeError::TooShort => write!(f, "page data too short"),
             DecodeError::BadMagic => write!(f, "bad page magic"),
             DecodeError::BadSize => write!(f, "bad page data size"),
+            DecodeError::BadDimensions => write!(f, "bad page dimensions (zero width or height)"),
+            DecodeError::TooLarge => write!(f, "page dimensions too large"),
         }
     }
 }
@@ -53,8 +63,16 @@ pub fn decode_page(data: &[u8]) -> Result<GrayImage, DecodeError> {
 
     let width = u16::from_le_bytes([data[4], data[5]]);
     let height = u16::from_le_bytes([data[6], data[7]]);
-    let data_size = u32::from_le_bytes([data[10], data[11], data[12], data[13]]) as usize;
+    // Reject degenerate/oversized dimensions before the payload-size
+    // check and before allocating width*height pixels.
+    if width == 0 || height == 0 {
+        return Err(DecodeError::BadDimensions);
+    }
     let (width, height) = (width as usize, height as usize);
+    if width * height > MAX_PIXELS {
+        return Err(DecodeError::TooLarge);
+    }
+    let data_size = u32::from_le_bytes([data[10], data[11], data[12], data[13]]) as usize;
 
     let expected = if is_xtg {
         width.div_ceil(8) * height
@@ -134,6 +152,52 @@ mod tests {
         let img = decode_page(&data).unwrap();
         assert_eq!(img.width, 10);
         assert!(img.pixels[..10].iter().all(|&p| p == 255));
+    }
+
+    fn header(magic: &[u8; 4], width: u16, height: u16, data_size: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(PAGE_HEADER_SIZE);
+        v.extend_from_slice(magic);
+        v.extend_from_slice(&width.to_le_bytes());
+        v.extend_from_slice(&height.to_le_bytes());
+        v.push(0); // colorMode
+        v.push(0); // compression
+        v.extend_from_slice(&data_size.to_le_bytes());
+        v.resize(PAGE_HEADER_SIZE, 0);
+        v
+    }
+
+    #[test]
+    fn rejects_huge_dims_before_payload_check() {
+        // 65535x65535 with a short (absent) payload. Old code reports
+        // BadSize via the payload-size check; the fix must reject the
+        // dimensions first with a distinguishable (non-BadSize) error,
+        // before any pixel allocation.
+        let data = header(b"XTG\0", 65535, 65535, 0);
+        assert_eq!(decode_page(&data), Err(DecodeError::TooLarge));
+    }
+
+    #[test]
+    fn rejects_zero_dimensions() {
+        assert_eq!(
+            decode_page(&header(b"XTG\0", 0, 8, 0)),
+            Err(DecodeError::BadDimensions),
+            "zero width"
+        );
+        assert_eq!(
+            decode_page(&header(b"XTG\0", 8, 0, 0)),
+            Err(DecodeError::BadDimensions),
+            "zero height"
+        );
+        assert_eq!(
+            decode_page(&header(b"XTH\0", 0, 8, 0)),
+            Err(DecodeError::BadDimensions),
+            "zero width (XTH)"
+        );
+        assert_eq!(
+            decode_page(&header(b"XTH\0", 8, 0, 0)),
+            Err(DecodeError::BadDimensions),
+            "zero height (XTH)"
+        );
     }
 
     #[test]
