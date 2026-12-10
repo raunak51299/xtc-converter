@@ -181,6 +181,12 @@ pub struct App {
     /// Index into `loaded_files` of the book currently open in the
     /// preview/worker, if any.
     current_file: Option<usize>,
+    /// A batch `ExportAll` is in flight (terminal event:
+    /// `ExportAllFinished`/`Error`; no `Done` follows).
+    exporting_all: bool,
+    /// `(done, total, file_name)` from the latest
+    /// `ExportAllProgress` event, for the bottom bar.
+    batch_progress: Option<(usize, usize, String)>,
 }
 
 impl App {
@@ -239,6 +245,8 @@ impl App {
             export_phase: None,
             loaded_files: Vec::new(),
             current_file: None,
+            exporting_all: false,
+            batch_progress: None,
         }
     }
 
@@ -323,7 +331,18 @@ impl App {
     /// so an Open can never queue behind (and be superseded-or-not
     /// underneath) a still-running conversion the user is viewing.
     fn can_open(&self) -> bool {
-        self.in_flight_runs == 0
+        self.in_flight_runs == 0 && !self.exporting_all
+    }
+
+    /// Whether a batch `ExportAll` may be sent: at least one file
+    /// loaded, and neither a conversion run, a single export, nor
+    /// another batch in flight (the worker is single-threaded;
+    /// queueing behind/between those would mix snapshots).
+    fn can_export_all(&self) -> bool {
+        !self.loaded_files.is_empty()
+            && !self.exporting_all
+            && !self.exporting
+            && self.in_flight_runs == 0
     }
 
     /// Whether `Export` may be sent: only with a completed snapshot
@@ -337,6 +356,7 @@ impl App {
         !self.pages.is_empty()
             && self.completed_quality.is_some()
             && !self.exporting
+            && !self.exporting_all
             && self.in_flight_runs == 0
     }
 
@@ -550,7 +570,12 @@ impl App {
                     self.export_phase = Some(phase);
                 }
                 Event::Error(message) => {
-                    if self.exporting {
+                    if self.exporting_all {
+                        // Terminal batch failure/cancel (no `Done`
+                        // follows): clear batch state, stay usable.
+                        self.exporting_all = false;
+                        self.batch_progress = None;
+                    } else if self.exporting {
                         // Terminal export failure (no `Done` follows):
                         // show it and stay usable.
                         self.exporting = false;
@@ -560,9 +585,22 @@ impl App {
                     }
                     self.error = Some(message);
                 }
-                // Batch events are wired to the UI in the Export
-                // All task; ignore them here for now.
-                Event::ExportAllProgress { .. } | Event::ExportAllFinished { .. } => {}
+                Event::ExportAllProgress {
+                    done,
+                    total,
+                    file_name,
+                } => {
+                    self.batch_progress = Some((done, total, file_name));
+                }
+                Event::ExportAllFinished {
+                    zip_path,
+                    succeeded,
+                    failures,
+                } => {
+                    self.exporting_all = false;
+                    self.batch_progress = None;
+                    self.status = Some(export_all_status(&zip_path, succeeded, &failures));
+                }
                 Event::Done => self.handle_done(),
             }
         }
@@ -832,6 +870,32 @@ impl App {
         });
     }
 
+    /// "Export All (.zip)": pick the ZIP destination (default
+    /// `books.zip`) and send the batch. The worker converts every
+    /// loaded file quietly with the settings snapshot at receipt;
+    /// panel title/author overrides deliberately do NOT apply to
+    /// batch books (each keeps its own metadata). `compress`
+    /// rides along so entries wrap as XTCZ when set.
+    fn export_all_dialog(&mut self) {
+        if !self.can_export_all() {
+            return;
+        }
+        let picked = rfd::FileDialog::new()
+            .set_file_name("books.zip")
+            .add_filter("ZIP archive", &["zip"])
+            .save_file();
+        let Some(path) = picked else { return };
+        self.exporting_all = true;
+        self.batch_progress = None;
+        self.error = None;
+        self.status = None;
+        self.worker.send(Command::ExportAll {
+            files: self.loaded_files.clone(),
+            zip_path: path,
+            compress: self.compress,
+        });
+    }
+
     /// "Export Page": save the currently displayed page's exact
     /// encoded bytes (XTG/XTH incl. header, already in memory) to a
     /// user-chosen path. Synchronous (one page), so no worker
@@ -876,6 +940,13 @@ impl App {
             return;
         };
         if since.elapsed() < DEBOUNCE {
+            return;
+        }
+        if self.exporting_all {
+            // Defer reruns until the batch ends: an Apply sent
+            // mid-batch would supersede it in the worker (and make
+            // Cancel target the Apply instead of the batch). The
+            // dirty flag stays set, so the rerun fires right after.
             return;
         }
         self.dirty_since = None;
@@ -1086,6 +1157,7 @@ impl App {
                     // conversion run is in flight, I1a).
                     ui.label(egui::RichText::new("Files").strong());
                     let can_act = self.can_open();
+                    let can_batch = self.can_export_all();
                     let rows: Vec<(usize, String, bool)> = self
                         .loaded_files
                         .iter()
@@ -1103,6 +1175,7 @@ impl App {
                     let mut switch_to: Option<usize> = None;
                     let mut remove_idx: Option<usize> = None;
                     let mut clear_all = false;
+                    let mut export_all = false;
                     if rows.is_empty() {
                         ui.label("No files loaded");
                     } else {
@@ -1126,6 +1199,15 @@ impl App {
                         {
                             clear_all = true;
                         }
+                        // Batch-export every loaded file to one ZIP
+                        // (quiet conversions; per-book failures are
+                        // reported in the finished status).
+                        if ui
+                            .add_enabled(can_batch, egui::Button::new("Export All (.zip)"))
+                            .clicked()
+                        {
+                            export_all = true;
+                        }
                     }
                     if let Some(i) = switch_to {
                         self.switch_to_file(i);
@@ -1135,6 +1217,9 @@ impl App {
                     }
                     if clear_all {
                         self.clear_loaded_files();
+                    }
+                    if export_all {
+                        self.export_all_dialog();
                     }
 
                     ui.separator();
@@ -1650,6 +1735,32 @@ impl App {
                         // the converting state and discard staged pages.
                         self.worker.send(Command::Cancel);
                     }
+                } else if self.exporting_all {
+                    let (fraction, label) = match &self.batch_progress {
+                        Some((done, total, file_name)) => (
+                            if *total > 0 {
+                                *done as f32 / *total as f32
+                            } else {
+                                0.0
+                            },
+                            format!("Exporting all — {file_name} ({done}/{total})"),
+                        ),
+                        None => (0.0, "Exporting all…".to_string()),
+                    };
+                    ui.label(label);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .show_percentage()
+                            .desired_width(180.0),
+                    );
+                    if ui.button("Cancel").clicked() {
+                        // Targets the batch run (the most recently
+                        // sent run; settings reruns are deferred
+                        // during a batch). The worker honors it
+                        // between files/pages, removes the temp
+                        // ZIP, and ends with `Error`.
+                        self.worker.send(Command::Cancel);
+                    }
                 } else if self.exporting {
                     let label = match self.export_phase {
                         Some(phase) => format!("Exporting — {phase}…"),
@@ -1769,6 +1880,7 @@ impl eframe::App for App {
         // run or export is in flight (and while a debounce is pending).
         if self.converting
             || self.exporting
+            || self.exporting_all
             || self.dirty_since.is_some()
             || self.persist_dirty_since.is_some()
         {
@@ -1802,6 +1914,25 @@ fn export_default_path(
     compressed: bool,
 ) -> Option<std::path::PathBuf> {
     completed_quality.map(|quality| crate::export::export_path_for(title, quality, compressed))
+}
+
+/// Bottom/status line for a finished batch: where the ZIP went,
+/// how many books succeeded, and any per-book failures by name.
+fn export_all_status(
+    zip_path: &std::path::Path,
+    succeeded: usize,
+    failures: &[String],
+) -> String {
+    if failures.is_empty() {
+        format!("Saved {} ({succeeded} book(s))", zip_path.display())
+    } else {
+        format!(
+            "Saved {} ({succeeded} book(s), {} failed: {})",
+            zip_path.display(),
+            failures.len(),
+            failures.join("; ")
+        )
+    }
 }
 
 /// Parse a 1-based numeric page jump (final review M5): returns the
@@ -2268,6 +2399,68 @@ mod tests {
         assert_eq!(app.loaded_files, vec![mini, other]);
         assert_eq!(app.current_file, Some(0));
         assert_eq!(app.in_flight_runs, 0, "append must not start a run");
+    }
+
+    #[test]
+    fn export_all_gating_rules() {
+        let mut app = App::new();
+        assert!(!app.can_export_all(), "no files loaded -> refused");
+        app.loaded_files.push(PathBuf::from("tests/fixtures/mini.epub"));
+        assert!(app.can_export_all());
+        app.note_run_started();
+        assert!(!app.can_export_all(), "refused while a run is in flight");
+        app.note_run_done();
+        assert!(app.can_export_all());
+        app.exporting = true;
+        assert!(!app.can_export_all(), "refused while single export in flight");
+        app.exporting = false;
+        app.exporting_all = true;
+        assert!(!app.can_export_all(), "refused while a batch is in flight");
+        assert!(!app.can_open(), "open/switch refused during batch");
+        app.pages = vec![b"XTG\0p".to_vec()];
+        app.completed_quality = Some(Quality::OneBit);
+        assert!(!app.can_export(), "single export refused during batch");
+        app.exporting_all = false;
+        assert!(app.can_export_all() && app.can_open() && app.can_export());
+    }
+
+    #[test]
+    fn export_all_status_formatting() {
+        assert_eq!(
+            export_all_status(std::path::Path::new("books.zip"), 2, &[]),
+            "Saved books.zip (2 book(s))"
+        );
+        assert_eq!(
+            export_all_status(std::path::Path::new("books.zip"), 2, &["bad.epub: boom".to_string()]),
+            "Saved books.zip (2 book(s), 1 failed: bad.epub: boom)"
+        );
+    }
+
+    #[test]
+    fn export_all_finished_event_clears_batch_state_and_sets_status() {
+        let mut app = App::new();
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("books.zip");
+        app.exporting_all = true;
+        app.worker.send(Command::ExportAll {
+            files: vec![
+                PathBuf::from("tests/fixtures/mini.epub"),
+                PathBuf::from("tests/fixtures/mini.epub"),
+            ],
+            zip_path: zip_path.clone(),
+            compress: false,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while app.exporting_all && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.exporting_all, "finished event must clear batch state");
+        assert!(app.batch_progress.is_none());
+        assert!(zip_path.exists());
+        let status = app.status.clone().expect("status must be set");
+        assert!(status.contains("(2 book(s))"), "status: {status}");
+        assert!(status.contains("books.zip"), "status: {status}");
     }
 
     #[test]
