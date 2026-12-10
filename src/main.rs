@@ -8,6 +8,7 @@ mod assets;
 mod engine;
 mod export;
 mod preview;
+mod progress;
 mod settings;
 mod worker;
 
