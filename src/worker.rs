@@ -265,6 +265,20 @@ pub enum Command {
         title_override: Option<String>,
         author_override: Option<String>,
     },
+    /// Batch-convert every file in `files` (in order) with the
+    /// settings snapshot stored at receipt — panel title/author
+    /// overrides are NOT applied (each book keeps its own metadata)
+    /// — and write the containers into one ZIP at `zip_path`
+    /// (temp-sibling then rename; `compress` wraps XT CZ entries).
+    /// Terminal event is [`Event::ExportAllFinished`] (`Error` on
+    /// cancel or when zero books succeed); no `Done` follows.
+    /// Assigned a run id like `Open`/`Apply`, so `Cancel` targets
+    /// the batch and a newer `Open`/`Apply` supersedes it.
+    ExportAll {
+        files: Vec<PathBuf>,
+        zip_path: PathBuf,
+        compress: bool,
+    },
     /// Cancel the most recently sent `Open`/`Apply` run. Applied at
     /// send time via the generation counter; the queued command itself
     /// is a no-op. Cancelling with no run active or queued emits no
@@ -302,6 +316,25 @@ pub enum Event {
     /// XTCZ wrapping, then "Writing"); purely informational for the
     /// progress display, so handlers may ignore it.
     ExportPhase(&'static str),
+    /// Batch progress: `done` of `total` books started (1-based
+    /// index of the book now converting, `file_name` being its
+    /// display name). Quiet per-book conversions emit no
+    /// `Opened`/`Page`/`Paginated`/`Progress` events.
+    ExportAllProgress {
+        done: usize,
+        total: usize,
+        file_name: String,
+    },
+    /// Terminal event of a successful `ExportAll` (at least one
+    /// book): the ZIP was written. `failures` lists per-book
+    /// `"name: reason"` strings for books that failed/skipped.
+    /// No `Done` follows. Cancel / zero successes end with
+    /// `Error` instead and leave no ZIP or temp file behind.
+    ExportAllFinished {
+        zip_path: PathBuf,
+        succeeded: usize,
+        failures: Vec<String>,
+    },
     /// Terminal event of a failed `Export` (no `Done` follows), or a
     /// failure inside an `Open`/`Apply` run (where `Done` follows
     /// immediately after).
@@ -404,7 +437,7 @@ impl WorkerHandle {
         let run_id = {
             let mut state = lock_cancel(&self.cancel);
             match &cmd {
-                Command::Open(_) | Command::Apply(_) => {
+                Command::Open(_) | Command::Apply(_) | Command::ExportAll { .. } => {
                     state.next_run_id = state.next_run_id.saturating_add(1);
                     state.next_run_id
                 }
@@ -445,9 +478,13 @@ struct State {
     /// export can never see truncated pages or a format tag that
     /// disagrees with the stored pages.
     completed: Option<CompletedBook>,
+    /// Path of the book `engine` currently holds (for restoring
+    /// the previewed book after a quiet batch conversion).
+    current_path: Option<PathBuf>,
 }
 
 /// A finished conversion, kept for export.
+#[derive(Clone)]
 struct CompletedBook {
     pages: PageSet,
     quality: Quality,
@@ -462,12 +499,14 @@ impl State {
             assets: None,
             settings: ConvertSettings::default(),
             completed: None,
+            current_path: None,
         }
     }
 
     fn clear_book(&mut self) {
         self.engine = None;
         self.completed = None;
+        self.current_path = None;
     }
 }
 
@@ -531,6 +570,7 @@ fn worker_main(
                         &ev_tx,
                         &cancel,
                         run_id,
+                        false,
                     );
                 }
                 // With no book open, Apply only stores the settings
@@ -547,6 +587,11 @@ fn worker_main(
                 author_override.as_deref(),
                 &ev_tx,
             ),
+            Command::ExportAll {
+                files,
+                zip_path,
+                compress,
+            } => do_export_all(&mut state, &files, &zip_path, compress, &ev_tx, &cancel, run_id),
         }
     }
 }
@@ -583,6 +628,7 @@ fn handle_open(
     match Engine::open(path, assets) {
         Ok(engine) => {
             state.engine = Some(engine);
+            state.current_path = Some(path.to_path_buf());
             // A different book: the previous book's completed pages
             // are not exportable under it.
             state.completed = None;
@@ -601,7 +647,18 @@ fn handle_open(
         ev_tx,
         cancel,
         run_id,
+        false,
     );
+}
+
+/// Outcome of one conversion run. Non-quiet runs also report it via
+/// events (`Done`, preceded by `Error` on failure); quiet batch runs
+/// (ExportAll) report only through this return value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConversionOutcome {
+    Completed,
+    Failed(String),
+    Cancelled,
 }
 
 /// Paginate with the current settings and render+encode every page,
@@ -612,6 +669,10 @@ fn handle_open(
 /// `completed` (together with the run's quality) only when the whole
 /// run succeeds; a cancel or error discards them and leaves the
 /// previous completed book untouched.
+///
+/// With `quiet` (ExportAll batch), no preview events are emitted at
+/// all — not even `Done`/`Error` — and the outcome is only returned;
+/// cancel/supersession are still checked before every page.
 fn run_conversion(
     engine: &mut Option<Engine>,
     completed: &mut Option<CompletedBook>,
@@ -619,13 +680,16 @@ fn run_conversion(
     ev_tx: &mpsc::Sender<Event>,
     cancel: &Mutex<CancelState>,
     run_id: u64,
-) {
+    quiet: bool,
+) -> ConversionOutcome {
     // Snapshot: a queued Apply must not change this run mid-book.
     let settings = settings.clone();
     let Some(engine) = engine.as_mut() else {
-        emit(ev_tx, Event::Error("no book open".to_string()));
-        emit(ev_tx, Event::Done);
-        return;
+        if !quiet {
+            emit(ev_tx, Event::Error("no book open".to_string()));
+            emit(ev_tx, Event::Done);
+        }
+        return ConversionOutcome::Failed("no book open".to_string());
     };
 
     let eff_device = effective_device(settings.device, settings.orientation);
@@ -667,9 +731,12 @@ fn run_conversion(
     let page_count = match engine.paginate() {
         Ok(n) => n,
         Err(e) => {
-            emit(ev_tx, Event::Error(format!("{e:#}")));
-            emit(ev_tx, Event::Done);
-            return;
+            let message = format!("{e:#}");
+            if !quiet {
+                emit(ev_tx, Event::Error(message.clone()));
+                emit(ev_tx, Event::Done);
+            }
+            return ConversionOutcome::Failed(message);
         }
     };
 
@@ -678,15 +745,15 @@ fn run_conversion(
     // rendering every page, instead of at build/export time after
     // the whole run (final review M8).
     if page_count > u16::MAX as usize {
-        emit(
-            ev_tx,
-            Event::Error(format!(
-                "book has {page_count} pages, exceeding the maximum of {} this format can store",
-                u16::MAX
-            )),
+        let message = format!(
+            "book has {page_count} pages, exceeding the maximum of {} this format can store",
+            u16::MAX
         );
-        emit(ev_tx, Event::Done);
-        return;
+        if !quiet {
+            emit(ev_tx, Event::Error(message.clone()));
+            emit(ev_tx, Event::Done);
+        }
+        return ConversionOutcome::Failed(message);
     }
 
     let meta = engine.metadata();
@@ -706,14 +773,16 @@ fn run_conversion(
             depth: e.depth,
         })
         .collect();
-    emit(
-        ev_tx,
-        Event::Opened {
-            metadata: meta.clone(),
-            toc: chapters.clone(),
-        },
-    );
-    emit(ev_tx, Event::Paginated { page_count });
+    if !quiet {
+        emit(
+            ev_tx,
+            Event::Opened {
+                metadata: meta.clone(),
+                toc: chapters.clone(),
+            },
+        );
+        emit(ev_tx, Event::Paginated { page_count });
+    }
 
     let width = eff_device.width;
     let height = eff_device.height;
@@ -731,40 +800,45 @@ fn run_conversion(
             // newer Open/Apply already queued) takes the same exit as
             // cancel: finish promptly instead of completing a run
             // whose pages/settings are already stale (final review I1b).
-            emit(ev_tx, Event::Done);
-            return;
+            if !quiet {
+                emit(ev_tx, Event::Done);
+            }
+            return ConversionOutcome::Cancelled;
         }
         // Copy the gray buffer immediately: it is only valid until the
         // next mutating engine call.
         let mut gray: Vec<u8> = match engine.render_page(index) {
             Ok(Some(buf)) => buf.to_vec(),
             Ok(None) => {
-                emit(
-                    ev_tx,
-                    Event::Error(format!("failed to render page {}", index + 1)),
-                );
-                emit(ev_tx, Event::Done);
-                return;
+                let message = format!("failed to render page {}", index + 1);
+                if !quiet {
+                    emit(ev_tx, Event::Error(message.clone()));
+                    emit(ev_tx, Event::Done);
+                }
+                return ConversionOutcome::Failed(message);
             }
             Err(e) => {
-                emit(ev_tx, Event::Error(format!("{e:#}")));
-                emit(ev_tx, Event::Done);
-                return;
+                let message = format!("{e:#}");
+                if !quiet {
+                    emit(ev_tx, Event::Error(message.clone()));
+                    emit(ev_tx, Event::Done);
+                }
+                return ConversionOutcome::Failed(message);
             }
         };
         if gray.len() != width as usize * height as usize {
-            emit(
-                ev_tx,
-                Event::Error(format!(
-                    "rendered page {} has unexpected size {} (expected {}x{})",
-                    index + 1,
-                    gray.len(),
-                    width,
-                    height
-                )),
+            let message = format!(
+                "rendered page {} has unexpected size {} (expected {}x{})",
+                index + 1,
+                gray.len(),
+                width,
+                height
             );
-            emit(ev_tx, Event::Done);
-            return;
+            if !quiet {
+                emit(ev_tx, Event::Error(message.clone()));
+                emit(ev_tx, Event::Done);
+            }
+            return ConversionOutcome::Failed(message);
         }
 
         // Image rects are in unrotated page coordinates; dithering
@@ -832,14 +906,16 @@ fn run_conversion(
             Quality::TwoBit => xtc_core::encode::encode_xth(width, height, &gray),
         };
         pages.push(data.clone());
-        emit(ev_tx, Event::Page { index, data });
-        emit(
-            ev_tx,
-            Event::Progress {
-                done: index + 1,
-                total: page_count,
-            },
-        );
+        if !quiet {
+            emit(ev_tx, Event::Page { index, data });
+            emit(
+                ev_tx,
+                Event::Progress {
+                    done: index + 1,
+                    total: page_count,
+                },
+            );
+        }
     }
     // Whole run succeeded: atomically replace the exportable book.
     // Pages, quality, metadata, and TOC all come from this run, so
@@ -854,7 +930,10 @@ fn run_conversion(
         metadata: meta,
         toc: chapters,
     });
-    emit(ev_tx, Event::Done);
+    if !quiet {
+        emit(ev_tx, Event::Done);
+    }
+    ConversionOutcome::Completed
 }
 
 /// Plain (non-dithered) quantization to the e-ink level values, using
@@ -944,6 +1023,38 @@ fn do_export(
         .completed
         .as_ref()
         .expect("page_count > 0 implies a completed book");
+    let bytes = match build_container_bytes(completed, title_override, author_override) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            emit(ev_tx, Event::Error(message));
+            return;
+        }
+    };
+    let compressed = dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xtcz"));
+    let bytes = if compressed {
+        emit(ev_tx, Event::ExportPhase("Compressing"));
+        xtc_core::xtcz::wrap(&bytes)
+    } else {
+        bytes
+    };
+
+    emit(ev_tx, Event::ExportPhase("Writing"));
+    match write_temp_then_rename(dest, &bytes) {
+        Ok(()) => emit(ev_tx, Event::Exported(dest.to_path_buf())),
+        Err(message) => emit(ev_tx, Event::Error(message)),
+    }
+}
+
+/// Build the XTC/XTCH container bytes for a completed conversion.
+/// The snapshot quality determines the format; non-empty overrides
+/// win over the book metadata (authoritative at export time).
+fn build_container_bytes(
+    completed: &CompletedBook,
+    title_override: Option<&str>,
+    author_override: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let format = match completed.quality {
         Quality::OneBit => PageFormat::Xtg,
         Quality::TwoBit => PageFormat::Xth,
@@ -986,27 +1097,268 @@ fn do_export(
         create_time,
     };
 
-    let bytes = match container::build(format, &pages, &chapters, &container_meta) {
-        Ok(bytes) => bytes,
+    container::build(format, &pages, &chapters, &container_meta)
+        .map_err(|e| e.to_string())
+}
+
+/// Display name for a book path (file name, else the full path).
+fn display_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Unique temporary sibling path for `dest` (same discipline as
+/// single-book export): `.<name>.tmp-<pid>-<counter>`.
+fn zip_temp_path(dest: &Path) -> PathBuf {
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir: &Path = dir.unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "books.zip".to_string());
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()))
+}
+
+/// Rename `tmp` onto `dest`, removing an existing destination and
+/// retrying once on platforms that refuse rename-over (as in
+/// [`write_temp_then_rename`]).
+fn rename_into_place(tmp: &Path, dest: &Path) -> Result<(), String> {
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let _ = std::fs::remove_file(dest);
+            match std::fs::rename(tmp, dest) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(tmp);
+                    Err(format!("writing {}: {first}", dest.display()))
+                }
+            }
+        }
+    }
+}
+
+/// Batch export: quiet-convert each file with the settings snapshot
+/// taken at receipt (stored settings clone; panel title/author
+/// overrides cleared so every book keeps its own metadata) and
+/// stream the containers into a ZIP at a temp sibling, renamed
+/// onto `zip_path` only on success. Per-book failures are
+/// collected and never abort the batch; cancel/supersession or
+/// zero successes remove the temp ZIP (destination untouched)
+/// and end with `Error`. The book that was open before the batch
+/// is restored afterwards (engine reopened, completed snapshot
+/// put back) so the previewed book stays the exportable one.
+fn do_export_all(
+    state: &mut State,
+    files: &[PathBuf],
+    zip_path: &Path,
+    compress: bool,
+    ev_tx: &mpsc::Sender<Event>,
+    cancel: &Mutex<CancelState>,
+    run_id: u64,
+) {
+    use std::collections::HashSet;
+    use std::io::Write as _;
+
+    if files.is_empty() {
+        emit(ev_tx, Event::Error("no files to export".to_string()));
+        return;
+    }
+    // Settings snapshot at command receipt. Title/author overrides
+    // from the panel deliberately do NOT apply to batch books.
+    let mut snapshot = state.settings.clone();
+    snapshot.title_override = None;
+    snapshot.author_override = None;
+    let prev_path = state.current_path.clone();
+    let prev_completed = state.completed.clone();
+    let total = files.len();
+
+    let tmp_path = zip_temp_path(zip_path);
+    let tmp_file = match std::fs::File::create(&tmp_path) {
+        Ok(f) => f,
         Err(e) => {
-            emit(ev_tx, Event::Error(e.to_string()));
+            emit(ev_tx, Event::Error(format!("writing {}: {e}", tmp_path.display())));
             return;
         }
     };
-    let compressed = dest
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("xtcz"));
-    let bytes = if compressed {
-        emit(ev_tx, Event::ExportPhase("Compressing"));
-        xtc_core::xtcz::wrap(&bytes)
-    } else {
-        bytes
-    };
+    let mut writer = zip::ZipWriter::new(tmp_file);
+    let options = zip::write::SimpleFileOptions::default();
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut succeeded = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    let mut cancelled = false;
 
-    emit(ev_tx, Event::ExportPhase("Writing"));
-    match write_temp_then_rename(dest, &bytes) {
-        Ok(()) => emit(ev_tx, Event::Exported(dest.to_path_buf())),
-        Err(message) => emit(ev_tx, Event::Error(message)),
+    for (idx, file) in files.iter().enumerate() {
+        let file_name = display_file_name(file);
+        if run_cancelled(cancel, run_id) || run_superseded(cancel, run_id) {
+            cancelled = true;
+            break;
+        }
+        emit(
+            ev_tx,
+            Event::ExportAllProgress {
+                done: idx + 1,
+                total,
+                file_name: file_name.clone(),
+            },
+        );
+        // Prepare shared assets (as in handle_open).
+        if state.assets.is_none() {
+            match Assets::prepare() {
+                Ok(assets) => state.assets = Some(assets),
+                Err(e) => {
+                    failures.push(format!("{file_name}: {e:#}"));
+                    continue;
+                }
+            }
+        }
+        let assets = state.assets.as_ref().expect("assets prepared above");
+        let engine = match Engine::open(file, assets) {
+            Ok(engine) => engine,
+            Err(e) => {
+                failures.push(format!("{file_name}: {e:#}"));
+                continue;
+            }
+        };
+        state.current_path = Some(file.clone());
+        state.completed = None;
+        let mut engine_slot = Some(engine);
+        let outcome = run_conversion(
+            &mut engine_slot,
+            &mut state.completed,
+            &snapshot,
+            ev_tx,
+            cancel,
+            run_id,
+            true,
+        );
+        state.engine = engine_slot;
+        match outcome {
+            ConversionOutcome::Completed => {
+                let completed = match state.completed.clone() {
+                    Some(c) => c,
+                    None => {
+                        failures.push(format!("{file_name}: no completed conversion"));
+                        continue;
+                    }
+                };
+                let built = build_container_bytes(&completed, None, None)
+                    .map(|bytes| {
+                        if compress {
+                            xtc_core::xtcz::wrap(&bytes)
+                        } else {
+                            bytes
+                        }
+                    });
+                let bytes = match built {
+                    Ok(bytes) => bytes,
+                    Err(message) => {
+                        failures.push(format!("{file_name}: {message}"));
+                        continue;
+                    }
+                };
+                let ext = if compress {
+                    "xtcz"
+                } else {
+                    match completed.quality {
+                        Quality::OneBit => "xtc",
+                        Quality::TwoBit => "xtch",
+                    }
+                };
+                let base = crate::export::sanitize_filename(&completed.metadata.title);
+                let mut entry_name = format!("{base}.{ext}");
+                let mut n = 2usize;
+                while !used_names.insert(entry_name.clone()) {
+                    entry_name = format!("{base} ({n}).{ext}");
+                    n += 1;
+                }
+                let written = match writer.start_file(&entry_name, options) {
+                    Ok(()) => writer.write_all(&bytes).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match written {
+                    Ok(()) => succeeded += 1,
+                    Err(message) => failures.push(format!("{file_name}: {message}")),
+                }
+            }
+            ConversionOutcome::Failed(message) => {
+                failures.push(format!("{file_name}: {message}"));
+            }
+            ConversionOutcome::Cancelled => {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+
+    if cancelled {
+        drop(writer);
+        let _ = std::fs::remove_file(&tmp_path);
+        restore_previous_book(state, &prev_path, &prev_completed);
+        emit(ev_tx, Event::Error("Export cancelled".to_string()));
+        return;
+    }
+    if succeeded == 0 {
+        drop(writer);
+        let _ = std::fs::remove_file(&tmp_path);
+        restore_previous_book(state, &prev_path, &prev_completed);
+        let detail = if failures.is_empty() {
+            "no books were exported".to_string()
+        } else {
+            failures.join("; ")
+        };
+        emit(ev_tx, Event::Error(format!("export all failed: {detail}")));
+        return;
+    }
+    match writer.finish() {
+        Ok(_) => match rename_into_place(&tmp_path, zip_path) {
+            Ok(()) => {
+                restore_previous_book(state, &prev_path, &prev_completed);
+                emit(
+                    ev_tx,
+                    Event::ExportAllFinished {
+                        zip_path: zip_path.to_path_buf(),
+                        succeeded,
+                        failures,
+                    },
+                );
+            }
+            Err(message) => {
+                restore_previous_book(state, &prev_path, &prev_completed);
+                emit(ev_tx, Event::Error(message));
+            }
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            restore_previous_book(state, &prev_path, &prev_completed);
+            emit(ev_tx, Event::Error(format!("writing {}: {e}", zip_path.display())));
+        }
+    }
+}
+
+/// Put back the book that was open before a batch: reopen its
+/// engine (so a later `Apply` reruns the previewed book, not the
+/// last batch book) and restore its completed snapshot. No-op
+/// when nothing was open before the batch or the previewed book
+/// is still current with a completed snapshot. If the previous
+/// book can no longer be opened, the worker is left on the last
+/// batch book (documented limitation).
+fn restore_previous_book(
+    state: &mut State,
+    prev_path: &Option<PathBuf>,
+    prev_completed: &Option<CompletedBook>,
+) {
+    let Some(prev) = prev_path else { return };
+    if state.current_path.as_deref() == Some(prev.as_path()) && state.completed.is_some() {
+        return;
+    }
+    let Some(assets) = state.assets.as_ref() else { return };
+    if let Ok(engine) = Engine::open(prev, assets) {
+        state.engine = Some(engine);
+        state.current_path = Some(prev.clone());
+        state.completed = prev_completed.clone();
     }
 }
 
@@ -1838,5 +2190,140 @@ mod tests {
             paginated[1],
             "the newer (superseding) run must stream every page"
         );
+    }
+
+    fn collect_until_export_all(w: &WorkerHandle, timeout: Duration) -> Vec<Event> {
+        collect_until(w, timeout, |e| {
+            matches!(e, Event::ExportAllFinished { .. } | Event::Error(_))
+        })
+    }
+
+    fn zip_entry_names_and_xtc_ok(zip_path: &std::path::Path) -> Vec<String> {
+        let bytes = std::fs::read(zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            names.push(entry.name().to_string());
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+            assert!(data.starts_with(b"XTC\0"), "entry {} must be an XTC container", names.last().unwrap());
+            let page_count = u16::from_le_bytes([data[6], data[7]]);
+            assert!(page_count > 0, "entry {} must have pages", names.last().unwrap());
+        }
+        names
+    }
+
+    #[test]
+    fn export_all_two_books_zip_parseable_and_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.epub");
+        let b = dir.path().join("b.epub");
+        std::fs::copy("tests/fixtures/mini.epub", &a).unwrap();
+        std::fs::copy("tests/fixtures/mini.epub", &b).unwrap();
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        w.send(Command::ExportAll {
+            files: vec![a, b],
+            zip_path: zip_path.clone(),
+            compress: false,
+        });
+        let events = collect_until_export_all(&w, Duration::from_secs(120));
+        let finished = events.iter().find_map(|e| match e {
+            Event::ExportAllFinished { zip_path, succeeded, failures } => {
+                Some((zip_path.clone(), *succeeded, failures.clone()))
+            }
+            _ => None,
+        }).expect("ExportAll must finish");
+        assert_eq!(finished.0, zip_path);
+        assert_eq!(finished.1, 2);
+        assert!(finished.2.is_empty(), "failures: {:?}", finished.2);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Opened { .. } | Event::Page { .. } | Event::Paginated { .. } | Event::Done)),
+            "batch conversion must be quiet: {events:?}"
+        );
+        let names = zip_entry_names_and_xtc_ok(&zip_path);
+        assert_eq!(names.len(), 2, "zip must hold both books: {names:?}");
+        assert_ne!(names[0], names[1], "duplicate titles must be disambiguated: {names:?}");
+        assert!(names[1].contains(" (2)"), "second entry gets (2) suffix: {names:?}");
+    }
+
+    #[test]
+    fn export_all_tolerates_bad_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let good1 = dir.path().join("good1.epub");
+        let bad = dir.path().join("bad.epub");
+        let good2 = dir.path().join("good2.epub");
+        std::fs::copy("tests/fixtures/mini.epub", &good1).unwrap();
+        // NOTE: plain text named .epub actually OPENS in crengine
+        // (text fallback), so the deterministic bad file is a
+        // missing path.
+        std::fs::copy("tests/fixtures/mini.epub", &good2).unwrap();
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        w.send(Command::ExportAll {
+            files: vec![good1, bad, good2],
+            zip_path: zip_path.clone(),
+            compress: false,
+        });
+        let events = collect_until_export_all(&w, Duration::from_secs(120));
+        let (succeeded, failures) = events.iter().find_map(|e| match e {
+            Event::ExportAllFinished { succeeded, failures, .. } => Some((*succeeded, failures.clone())),
+            _ => None,
+        }).expect("batch with successes must finish, not error");
+        assert_eq!(succeeded, 2);
+        assert_eq!(failures.len(), 1, "one failure collected: {failures:?}");
+        assert!(failures[0].contains("bad.epub"), "{failures:?}");
+        let names = zip_entry_names_and_xtc_ok(&zip_path);
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn export_all_zero_successes_errors_and_leaves_no_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.epub"); // intentionally not created
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        w.send(Command::ExportAll {
+            files: vec![bad],
+            zip_path: zip_path.clone(),
+            compress: false,
+        });
+        let events = collect_until_export_all(&w, Duration::from_secs(120));
+        assert!(events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::ExportAllFinished { .. })));
+        assert!(!zip_path.exists(), "no zip may be left behind");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn export_all_cancel_leaves_no_zip_or_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("book{i}.epub"));
+            std::fs::copy("tests/fixtures/mini.epub", &p).unwrap();
+            files.push(p);
+        }
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        w.send(Command::ExportAll {
+            files,
+            zip_path: zip_path.clone(),
+            compress: false,
+        });
+        w.send(Command::Cancel);
+        let events = collect_until_export_all(&w, Duration::from_secs(120));
+        assert!(events.iter().any(|e| matches!(e, Event::Error(_))), "cancel must be terminal Error: {events:?}");
+        assert!(!zip_path.exists(), "cancelled batch must not leave a zip");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
     }
 }

@@ -4445,6 +4445,7 @@ dependencies = [
  "tempfile 3.27.0",
  "ttf-parser 0.15.2",
  "xtc-core",
+ "zip",
 ]
 
 [[package]]

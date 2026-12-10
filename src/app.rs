@@ -550,6 +550,9 @@ impl App {
                     }
                     self.error = Some(message);
                 }
+                // Batch events are wired to the UI in the Export
+                // All task; ignore them here for now.
+                Event::ExportAllProgress { .. } | Event::ExportAllFinished { .. } => {}
                 Event::Done => self.handle_done(),
             }
         }
