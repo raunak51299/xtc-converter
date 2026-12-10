@@ -1145,6 +1145,7 @@ impl App {
     fn settings_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("settings_panel")
             .default_width(260.0)
+            .width_range(200.0..=400.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Settings");
@@ -1158,16 +1159,22 @@ impl App {
                     ui.label(egui::RichText::new("Files").strong());
                     let can_act = self.can_open();
                     let can_batch = self.can_export_all();
-                    let rows: Vec<(usize, String, bool)> = self
+                    // Display names are elided (full name on hover): a
+                    // single very long filename must not force the
+                    // panel wide (its min width follows content).
+                    let rows: Vec<(usize, String, String, bool)> = self
                         .loaded_files
                         .iter()
                         .enumerate()
                         .map(|(i, p)| {
+                            let full = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.display().to_string());
                             (
                                 i,
-                                p.file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| p.display().to_string()),
+                                elide_filename(&full, 30),
+                                full,
                                 self.current_file == Some(i),
                             )
                         })
@@ -1179,12 +1186,12 @@ impl App {
                     if rows.is_empty() {
                         ui.label("No files loaded");
                     } else {
-                        for (i, name, is_current) in &rows {
+                        for (i, name, full, is_current) in &rows {
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(can_act, |ui| {
-                                    if ui.selectable_label(*is_current, name.as_str()).clicked()
-                                        && !is_current
-                                    {
+                                    let resp = ui.selectable_label(*is_current, name.as_str());
+                                    resp.clone().on_hover_text(full.as_str());
+                                    if resp.clicked() && !is_current {
                                         switch_to = Some(*i);
                                     }
                                     if ui.small_button("×").clicked() {
@@ -1953,6 +1960,21 @@ fn toc_indent(depth: u8) -> f32 {
     12.0 + f32::from(depth) * 15.0
 }
 
+/// Elide a filename to at most `max_chars` characters (counted in
+/// chars, so multi-byte sequences are never split): strings within
+/// the limit pass through unchanged; longer ones keep the first
+/// `max_chars - 1` chars plus an ellipsis. Keeps the Files list
+/// from forcing the settings panel wider than its range.
+fn elide_filename(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
 /// First `.epub` path (case-insensitive extension) in a drag-drop
 /// set, if any. Non-EPUB drops are ignored.
 fn epub_from_drop(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
@@ -2315,6 +2337,25 @@ mod tests {
         assert_eq!(epub_from_drop(&[p("a.txt"), p("b.pdf")]), None);
         assert_eq!(epub_from_drop(&[]), None);
         assert_eq!(epub_from_drop(&[p("noext"), p("x.epub.bak")]), None);
+    }
+
+    #[test]
+    fn elide_filename_truncates_long_names() {
+        // Short names and exact-limit names pass through unchanged.
+        assert_eq!(elide_filename("short.epub", 30), "short.epub");
+        let exact = "a".repeat(30);
+        assert_eq!(elide_filename(&exact, 30), exact);
+        // Long Z-Library-style names elide to max_chars incl. ellipsis.
+        let long = "The Capitalist Manifesto Why the Global Free Market (x).epub";
+        let out = elide_filename(long, 30);
+        assert_eq!(out.chars().count(), 30);
+        assert!(out.ends_with('…'));
+        assert!(long.starts_with(out.trim_end_matches('…')));
+        // Multi-byte chars are never split.
+        let uni = "é".repeat(40);
+        let out = elide_filename(&uni, 30);
+        assert_eq!(out.chars().count(), 30);
+        assert!(out.ends_with('…'));
     }
 
     #[test]
