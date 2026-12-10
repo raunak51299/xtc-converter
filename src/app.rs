@@ -1465,7 +1465,6 @@ impl App {
                     ui.add(
                         egui::ProgressBar::new(fraction)
                             .show_percentage()
-                            .animate(true)
                             .desired_width(180.0),
                     );
                     if ui.button("Cancel").clicked() {
@@ -1482,7 +1481,6 @@ impl App {
                     ui.label(label);
                     ui.add(
                         egui::ProgressBar::new(0.0)
-                            .animate(true)
                             .desired_width(180.0),
                     );
                 } else if let Some(status) = &self.status {
