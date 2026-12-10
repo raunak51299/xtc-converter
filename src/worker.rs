@@ -35,8 +35,9 @@
 //! `Apply` run ends with `Done` (after `Error` on failure, or alone on
 //! cancel); an `Export` ends with `Exported` or `Error` and is *not*
 //! followed by `Done`; `Opened` is re-emitted on every run as an
-//! idempotent metadata/TOC refresh; `Apply` with no book open and an
-//! idle `Cancel` emit nothing.
+//! idempotent metadata/TOC refresh; `Apply` with no book open
+//! emits a bare `Done` (settings only), and an idle `Cancel`
+//! emits nothing.
 
 use crate::assets::Assets;
 use crate::engine::{BookMetadata, Device, Engine, Rect, TocEntry, Typography};
@@ -251,8 +252,11 @@ pub enum Command {
     /// ends with [`Event::Done`] (after [`Event::Error`] on failure).
     Open(PathBuf),
     /// Replace the conversion settings and re-run if a book is open.
-    /// With no book open, only the settings are stored and no event is
-    /// emitted. Pending `Apply`s are coalesced (newest wins).
+    /// With no book open, only the settings are stored, but the run
+    /// still ends with a bare [`Event::Done`] — the pairing invariant
+    /// (exactly one terminal `Done` per sent `Open`/`Apply`) is
+    /// unconditional. Pending `Apply`s are coalesced (newest wins);
+    /// coalesced-away ones likewise end with a bare `Done`.
     Apply(ConvertSettings),
     /// Export the last successfully completed run. Terminal event is
     /// [`Event::Exported`] or [`Event::Error`]; no `Done` follows.
@@ -347,9 +351,9 @@ pub enum Event {
     /// Terminal event of an `Open`/`Apply` run: success, failure
     /// (after `Error`), cancel, supersession by a newer run, or an
     /// `Apply` coalesced away in favour of a newer queued one (for a
-    /// coalesced-away `Apply` this `Done` is the only event). Not
-    /// emitted for `Export`, for `Apply` with no book open, or for an
-    /// idle `Cancel`.
+    /// coalesced-away `Apply` this `Done` is the only event, as it
+    /// is for an `Apply` with no book open — that pairing is
+    /// unconditional). Not emitted for `Export` or an idle `Cancel`.
     Done,
 }
 
@@ -578,9 +582,16 @@ fn worker_main(
                         run_id,
                         false,
                     );
+                } else {
+                    // With no book open, Apply only stores the
+                    // settings — but it must still end with its bare
+                    // Done. The app counts every Apply it sends;
+                    // skipping this Done leaks `in_flight_runs`
+                    // permanently when an Apply was counted during
+                    // an Open that then failed. Regression tests
+                    // (`apply_*_still_ends_with_done`) pin this.
+                    emit(&ev_tx, Event::Done);
                 }
-                // With no book open, Apply only stores the settings
-                // (and emits no event).
             }
             Command::Export {
                 path,
@@ -1346,26 +1357,33 @@ fn do_export_all(
 
 /// Put back the book that was open before a batch: reopen its
 /// engine (so a later `Apply` reruns the previewed book, not the
-/// last batch book) and restore its completed snapshot. No-op
-/// when nothing was open before the batch or the previewed book
-/// is still current with a completed snapshot. If the previous
-/// book can no longer be opened, the worker is left on the last
-/// batch book (documented limitation).
+/// last batch book) and restore its completed snapshot. Fail-closed:
+/// with no previous book, or when the previous book can no longer be
+/// opened, the worker state is cleared — the last batch book is
+/// NEVER left live, where a later `Apply` would silently convert or
+/// export it under the previewed book's identity. No-op only when
+/// the previewed book is still current with a completed snapshot.
 fn restore_previous_book(
     state: &mut State,
     prev_path: &Option<PathBuf>,
     prev_completed: &Option<CompletedBook>,
 ) {
-    let Some(prev) = prev_path else { return };
+    let Some(prev) = prev_path else {
+        state.clear_book();
+        return;
+    };
     if state.current_path.as_deref() == Some(prev.as_path()) && state.completed.is_some() {
         return;
     }
-    let Some(assets) = state.assets.as_ref() else { return };
-    if let Ok(engine) = Engine::open(prev, assets) {
-        state.engine = Some(engine);
-        state.current_path = Some(prev.clone());
-        state.completed = prev_completed.clone();
+    if let Some(assets) = state.assets.as_ref() {
+        if let Ok(engine) = Engine::open(prev, assets) {
+            state.engine = Some(engine);
+            state.current_path = Some(prev.clone());
+            state.completed = prev_completed.clone();
+            return;
+        }
     }
+    state.clear_book();
 }
 
 static TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -1469,6 +1487,84 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn apply_with_no_book_open_still_ends_with_done() {
+        // Regression (critical pairing leak): an Apply that arrives
+        // with no engine open must still terminate with exactly one
+        // bare Done. The app counts every Apply it sends; if this
+        // Done is missing, `in_flight_runs` leaks and the UI wedges.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Apply(ConvertSettings::default()));
+        let events = collect_until_done(&w, Duration::from_secs(10));
+        let dones = events.iter().filter(|e| matches!(e, Event::Done)).count();
+        assert_eq!(dones, 1, "no-engine Apply must emit one Done: {events:?}");
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error(_))),
+            "bare Done carries no Error: {events:?}"
+        );
+    }
+
+    #[test]
+    fn apply_after_failed_open_still_ends_with_done() {
+        // Regression (critical pairing leak, exact trigger): a
+        // settings change during an Open that then fails must not
+        // lose its Done. Open fails (missing file) -> Error+Done;
+        // the queued Apply then has no engine and must still pair.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/does-not-exist.epub")));
+        let opened = collect_until_done(&w, Duration::from_secs(30));
+        assert!(opened.iter().any(|e| matches!(e, Event::Error(_))), "{opened:?}");
+        assert_eq!(
+            opened.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1,
+            "{opened:?}"
+        );
+        w.send(Command::Apply(ConvertSettings::default()));
+        let applied = collect_until_done(&w, Duration::from_secs(10));
+        assert_eq!(
+            applied.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1,
+            "Apply after failed Open must still end with Done: {applied:?}"
+        );
+    }
+
+    #[test]
+    fn export_all_without_prior_book_leaves_no_live_batch_book() {
+        // Regression (fail-closed restore): ExportAll with no book
+        // previously open must not leave the last batch book live in
+        // the worker. A later Apply must be a bare Done (settings
+        // stored only), never a silent conversion of the batch book.
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book.epub");
+        std::fs::copy("tests/fixtures/mini.epub", &book).unwrap();
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        w.send(Command::ExportAll {
+            files: vec![book],
+            zip_path,
+            compress: false,
+        });
+        let batch = collect_until_export_all(&w, Duration::from_secs(120));
+        assert!(
+            batch.iter().any(|e| matches!(e, Event::ExportAllFinished { .. })),
+            "batch must succeed: {batch:?}"
+        );
+        w.send(Command::Apply(ConvertSettings::default()));
+        let applied = collect_until_done(&w, Duration::from_secs(30));
+        assert_eq!(
+            applied.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1,
+            "Apply must pair with one Done: {applied:?}"
+        );
+        let ran_conversion = applied.iter().any(|e| matches!(e, Event::Opened { .. }))
+            || applied.iter().any(|e| matches!(e, Event::Page { .. }))
+            || applied.iter().any(|e| matches!(e, Event::Paginated { .. }));
+        assert!(
+            !ran_conversion,
+            "batch book must not be live after ExportAll: {applied:?}"
+        );
     }
 
     #[test]
@@ -1822,7 +1918,9 @@ mod tests {
         let w = WorkerHandle::spawn();
         w.send(Command::Apply(settings));
         w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
-        let events = collect_until_done(&w, Duration::from_secs(60));
+        // Two Dones: the seed Apply's bare Done (no engine yet —
+        // pairing is unconditional now) and the Open run's Done.
+        let events = collect_until_dones(&w, 2, Duration::from_secs(60));
         let first = page_datas(&events)
             .first()
             .expect("run must stream page 0")
@@ -1954,7 +2052,8 @@ mod tests {
             let w = WorkerHandle::spawn();
             w.send(Command::Apply(settings));
             w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
-            let events = collect_until_done(&w, Duration::from_secs(60));
+            // Two Dones: seed Apply's bare Done + Open run's Done.
+            let events = collect_until_dones(&w, 2, Duration::from_secs(60));
             page_datas(&events).into_iter().cloned().collect()
         }
         fn decode(data: &[u8]) -> Vec<u8> {

@@ -202,11 +202,7 @@ impl App {
         // the opened book's language); nothing to seed here.
         let window_size = [persisted.window_width, persisted.window_height];
         let worker = WorkerHandle::spawn();
-        // Seed-only Apply (no book open: the worker stores it and
-        // emits no events, hence no `Done`), so it is deliberately
-        // NOT counted in `in_flight_runs`.
-        worker.send(Command::Apply(settings.clone()));
-        App {
+        let app = App {
             worker,
             pages: Vec::new(),
             pending_pages: Vec::new(),
@@ -247,7 +243,27 @@ impl App {
             current_file: None,
             exporting_all: false,
             batch_progress: None,
+        };
+        // Seed handshake: send the settings seed now that the app
+        // exists, then consume its bare Done before returning. The
+        // worker answers every Apply with exactly one Done (bare
+        // when no engine is open), so waiting for it here keeps
+        // startup counts at zero and guarantees no later run can be
+        // prematurely released by the seed's Done. Best-effort: on
+        // a 5s timeout (worker wedged at startup) proceed anyway —
+        // `note_run_done` saturates at zero.
+        app.worker.send(Command::Apply(app.settings.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if app.worker.drain().iter().any(|e| matches!(e, Event::Done)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        app
     }
 
     /// Pages currently fit for display: the last completed set, or —
@@ -933,8 +949,9 @@ impl App {
 
     /// Send the debounced `Apply` once settings have been stable for
     /// [`DEBOUNCE`]. With no book open the worker only stores the
-    /// settings (no events), which is exactly what we want: a later
-    /// `Open` then runs with the settings shown in the panel.
+    /// settings and answers with a bare `Done`, which is exactly
+    /// what we want: a later `Open` then runs with the settings
+    /// shown in the panel, and the run count stays paired.
     fn maybe_send_apply(&mut self) {
         let Some(since) = self.dirty_since else {
             return;
@@ -952,12 +969,16 @@ impl App {
         self.dirty_since = None;
         let settings = self.build_settings();
         self.error = None;
-        // Count the run only when the worker will actually run one
-        // (a book is open or a run is already in flight); a seed-only
-        // Apply with no book open emits no `Done` to pair with.
-        if self.book_open || self.converting {
-            self.note_run_started();
-        }
+        // Count EVERY Apply sent, unconditionally. The worker
+        // guarantees exactly one terminal Done per Apply (a bare
+        // Done when no engine is open, bare Dones for coalesced
+        // ones). The old `book_open || converting` guess diverged
+        // from the worker's engine state in both directions: it
+        // leaked the count permanently (Apply counted during a
+        // failing Open, then dropped silently) and it left real
+        // conversions uncounted (premature release). See the
+        // `apply_is_counted_even_with_no_book_open` regression test.
+        self.note_run_started();
         self.worker.send(Command::Apply(settings));
     }
 
@@ -2235,6 +2256,41 @@ mod tests {
         assert_eq!(app.in_flight_runs, 0, "Done must release the run");
         assert!(!app.pages.is_empty());
         assert!(app.can_export());
+    }
+
+    #[test]
+    fn apply_is_counted_even_with_no_book_open() {
+        // Regression (critical pairing leak): the app must count
+        // EVERY Apply it sends. Gating the count on
+        // `book_open || converting` diverges from the worker's
+        // engine state: during a failing Open the Apply was counted
+        // but got no Done (leak), and with no book open it was not
+        // counted but could still run (premature release).
+        let mut app = App::new();
+        // Let any startup handshake settle so counts start at zero.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "startup must settle to zero runs");
+        assert!(!app.book_open);
+        assert!(!app.converting);
+
+        app.dirty_since = Some(std::time::Instant::now() - DEBOUNCE * 2);
+        app.maybe_send_apply();
+        assert_eq!(app.in_flight_runs, 1, "every Apply send must be counted");
+        assert!(app.converting);
+
+        // The worker answers a no-engine Apply with a bare Done,
+        // which must release the count (no leak).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0, "Apply's Done must release the run");
+        assert!(!app.converting);
     }
 
     #[test]
