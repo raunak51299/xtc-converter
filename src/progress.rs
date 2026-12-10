@@ -109,15 +109,18 @@ pub struct PageBarInfo<'a> {
     pub negative: bool,
 }
 
-fn bundled_font() -> &'static Font {
-    static FONT: OnceLock<Font> = OnceLock::new();
+fn parse_bundled_font(bytes: &[u8]) -> Option<Font> {
+    Font::from_bytes(bytes, FontSettings::default()).ok()
+}
+
+fn bundled_font() -> Option<&'static Font> {
+    static FONT: OnceLock<Option<Font>> = OnceLock::new();
+    // Never panic the worker thread over a corrupt bundled font:
+    // None means the progress bar is drawn without its text labels.
     FONT.get_or_init(|| {
-        Font::from_bytes(
-            include_bytes!("../assets/fonts/NotoSans-Regular.ttf").as_slice(),
-            FontSettings::default(),
-        )
-        .expect("bundled NotoSans-Regular.ttf must parse")
+        parse_bundled_font(include_bytes!("../assets/fonts/NotoSans-Regular.ttf").as_slice())
     })
+    .as_ref()
 }
 
 fn set_px(gray: &mut [u8], width: u16, height: u16, x: i32, y: i32, value: u8) {
@@ -269,15 +272,13 @@ pub fn draw_progress(
     }
     let right_text = right_parts.join("  ");
 
-    let left_w = if left_text.is_empty() {
-        0.0
-    } else {
-        text_width(font, &left_text, px)
+    let left_w = match font {
+        Some(f) if !left_text.is_empty() => text_width(f, &left_text, px),
+        _ => 0.0,
     };
-    let right_w = if right_text.is_empty() {
-        0.0
-    } else {
-        text_width(font, &right_text, px)
+    let right_w = match font {
+        Some(f) if !right_text.is_empty() => text_width(f, &right_text, px),
+        _ => 0.0,
     };
 
     let has_any_line = cfg.show_book_line || cfg.show_chapter_progress;
@@ -286,11 +287,15 @@ pub fn draw_progress(
         let line_y = base_y as f32 + 4.0;
         let text_y = base_y as f32 + bar_h as f32 - px / 2.0 - 1.0;
         if !left_text.is_empty() {
-            draw_text(gray, width, height, font, &left_text, padding as f32, text_y, px, ink);
+            if let Some(font) = font {
+                draw_text(gray, width, height, font, &left_text, padding as f32, text_y, px, ink);
+            }
         }
         if !right_text.is_empty() {
-            let x = width as f32 - padding as f32 - right_w;
-            draw_text(gray, width, height, font, &right_text, x, text_y, px, ink);
+            if let Some(font) = font {
+                let x = width as f32 - padding as f32 - right_w;
+                draw_text(gray, width, height, font, &right_text, x, text_y, px, ink);
+            }
         }
         (padding as f32, width as f32 - padding as f32, line_y)
     } else {
@@ -299,11 +304,15 @@ pub fn draw_progress(
         let bar_end = width as f32 - padding as f32
             - if right_text.is_empty() { 0.0 } else { right_w + 12.0 };
         if !left_text.is_empty() {
-            draw_text(gray, width, height, font, &left_text, padding as f32, center_y, px, ink);
+            if let Some(font) = font {
+                draw_text(gray, width, height, font, &left_text, padding as f32, center_y, px, ink);
+            }
         }
         if !right_text.is_empty() {
-            let x = width as f32 - padding as f32 - right_w;
-            draw_text(gray, width, height, font, &right_text, x, center_y, px, ink);
+            if let Some(font) = font {
+                let x = width as f32 - padding as f32 - right_w;
+                draw_text(gray, width, height, font, &right_text, x, center_y, px, ink);
+            }
         }
         (bar_start, bar_end, center_y)
     };
@@ -385,6 +394,15 @@ mod tests {
             chapter_starts: &[0, 25, 50, 75],
             negative: false,
         }
+    }
+
+    #[test]
+    fn parse_bundled_font_rejects_corrupt_bytes_without_panicking() {
+        // The per-page progress-bar font load must never panic the
+        // worker thread: corrupt bytes yield None (bar draws
+        // without text), valid bundled bytes yield Some.
+        assert!(parse_bundled_font(b"this is not a font").is_none());
+        assert!(parse_bundled_font(include_bytes!("../assets/fonts/NotoSans-Regular.ttf")).is_some());
     }
 
     #[test]

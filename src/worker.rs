@@ -43,7 +43,7 @@ use crate::assets::Assets;
 use crate::engine::{BookMetadata, Device, Engine, Rect, TocEntry, Typography};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xtc_core::container::{self, PageFormat};
@@ -270,7 +270,10 @@ pub enum Command {
         author_override: Option<String>,
     },
     /// Batch-convert every file in `files` (in order) with the
-    /// settings snapshot stored at receipt — panel title/author
+    /// settings snapshot carried in the command — built from the
+    /// panel at send time, so a change still inside the debounce
+    /// window (or made while the save picker was open) IS included,
+    /// unlike the worker's stored settings. Panel title/author
     /// overrides are NOT applied (each book keeps its own metadata)
     /// — and write the containers into one ZIP at `zip_path`
     /// (temp-sibling then rename; `compress` wraps XT CZ entries).
@@ -282,6 +285,7 @@ pub enum Command {
         files: Vec<PathBuf>,
         zip_path: PathBuf,
         compress: bool,
+        settings: ConvertSettings,
     },
     /// Forget the open book and its exportable snapshot (engine
     /// dropped). Emits no event and starts no run — used when the
@@ -401,7 +405,7 @@ fn run_superseded(cancel: &Mutex<CancelState>, run_id: u64) -> bool {
 }
 
 /// A queued command plus the run id assigned at send time (0 for
-/// `Export`/`Cancel`, which start no run of their own).
+/// `Cancel`/`ClearBook`, which start no run of their own).
 struct QueuedCommand {
     run_id: u64,
     command: Command,
@@ -412,6 +416,20 @@ pub struct WorkerHandle {
     tx: mpsc::Sender<QueuedCommand>,
     rx: Mutex<mpsc::Receiver<Event>>,
     cancel: Arc<Mutex<CancelState>>,
+    /// False once the worker thread has exited (normally or via
+    /// panic) — the app's watchdog polls this to avoid repainting a
+    /// dead "converting" state forever.
+    thread_alive: Arc<AtomicBool>,
+}
+
+/// Sets the liveness flag false when the worker thread exits for
+/// any reason (channel close or panic unwind through `worker_main`).
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Drop for WorkerHandle {
@@ -431,11 +449,44 @@ impl WorkerHandle {
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
         let cancel = Arc::new(Mutex::new(CancelState::new()));
         let thread_cancel = Arc::clone(&cancel);
-        std::thread::spawn(move || worker_main(cmd_rx, ev_tx, thread_cancel));
+        let thread_alive = Arc::new(AtomicBool::new(true));
+        let thread_alive_thread = Arc::clone(&thread_alive);
+        std::thread::spawn(move || {
+            let _guard = AliveGuard(thread_alive_thread);
+            worker_main(cmd_rx, ev_tx, thread_cancel);
+        });
         WorkerHandle {
             tx: cmd_tx,
             rx: Mutex::new(ev_rx),
             cancel,
+            thread_alive,
+        }
+    }
+
+    /// True while the worker thread is running. False after it
+    /// exits for any reason (channel closed by dropping the handle
+    /// is the caller's own doing; a panic in `worker_main` lands
+    /// here too via the thread's exit guard).
+    pub fn is_alive(&self) -> bool {
+        self.thread_alive.load(Ordering::Relaxed)
+    }
+
+    /// Test handle whose thread exits immediately (see the
+    /// worker-death watchdog test in `app.rs`).
+    #[cfg(test)]
+    pub fn spawn_exiting_for_test() -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<QueuedCommand>();
+        let (_ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let thread_alive = Arc::new(AtomicBool::new(true));
+        let thread_alive_thread = Arc::clone(&thread_alive);
+        std::thread::spawn(move || {
+            let _guard = AliveGuard(thread_alive_thread);
+        });
+        WorkerHandle {
+            tx: cmd_tx,
+            rx: Mutex::new(ev_rx),
+            cancel: Arc::new(Mutex::new(CancelState::new())),
+            thread_alive,
         }
     }
 
@@ -446,7 +497,10 @@ impl WorkerHandle {
         let run_id = {
             let mut state = lock_cancel(&self.cancel);
             match &cmd {
-                Command::Open(_) | Command::Apply(_) | Command::ExportAll { .. } => {
+                // Export also gets a run id (bumped here) so a
+                // following Cancel targets it — single exports can
+                // sit in compress/write for seconds on big books.
+                Command::Open(_) | Command::Apply(_) | Command::Export { .. } | Command::ExportAll { .. } => {
                     state.next_run_id = state.next_run_id.saturating_add(1);
                     state.next_run_id
                 }
@@ -454,7 +508,7 @@ impl WorkerHandle {
                     state.cancelled_run_id = state.next_run_id;
                     0
                 }
-                Command::Export { .. } | Command::ClearBook => 0,
+                Command::ClearBook => 0,
             }
         };
         // If the worker thread has exited there is nobody to notify.
@@ -603,12 +657,24 @@ fn worker_main(
                 title_override.as_deref(),
                 author_override.as_deref(),
                 &ev_tx,
+                &cancel,
+                run_id,
             ),
             Command::ExportAll {
                 files,
                 zip_path,
                 compress,
-            } => do_export_all(&mut state, &files, &zip_path, compress, &ev_tx, &cancel, run_id),
+                settings,
+            } => do_export_all(
+                &mut state,
+                &files,
+                &zip_path,
+                compress,
+                settings,
+                &ev_tx,
+                &cancel,
+                run_id,
+            ),
         }
     }
 }
@@ -1022,7 +1088,15 @@ fn do_export(
     title_override: Option<&str>,
     author_override: Option<&str>,
     ev_tx: &mpsc::Sender<Event>,
+    cancel: &Mutex<CancelState>,
+    run_id: u64,
 ) {
+    // Cancellable: a Cancel sent after this Export (recorded at
+    // send time against this run id) aborts before any work/file.
+    if run_cancelled(cancel, run_id) {
+        emit(ev_tx, Event::Error("Export cancelled".to_string()));
+        return;
+    }
     // Only a successfully completed run is exportable. Its snapshot
     // quality (not the current settings, which may belong to a later
     // cancelled/failed rerun) determines the container format, so the
@@ -1056,6 +1130,13 @@ fn do_export(
     } else {
         bytes
     };
+
+    // Re-check after the (potentially slow) compress phase, before
+    // anything touches the destination file.
+    if run_cancelled(cancel, run_id) {
+        emit(ev_tx, Event::Error("Export cancelled".to_string()));
+        return;
+    }
 
     emit(ev_tx, Event::ExportPhase("Writing"));
     match write_temp_then_rename(dest, &bytes) {
@@ -1125,34 +1206,20 @@ fn display_file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Unique temporary sibling path for `dest` (same discipline as
-/// single-book export): `.<name>.tmp-<pid>-<counter>`.
-fn zip_temp_path(dest: &Path) -> PathBuf {
-    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir: &Path = dir.unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "books.zip".to_string());
-    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()))
-}
-
-/// Rename `tmp` onto `dest`, removing an existing destination and
-/// retrying once on platforms that refuse rename-over (as in
-/// [`write_temp_then_rename`]).
+/// Rename `tmp` onto `dest` in a single attempt. The destination
+/// is NEVER removed first: if the rename fails, any previous good
+/// file at `dest` stays intact and only the temp is removed.
+/// Retained as the path-based rename primitive (unit-tested); the
+/// batch ZIP path uses `NamedTempFile::persist`, which is the same
+/// single-rename/no-delete-first contract and the only rename that
+/// works for a Windows delete-on-close temp handle.
+#[allow(dead_code)]
 fn rename_into_place(tmp: &Path, dest: &Path) -> Result<(), String> {
     match std::fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
-        Err(first) => {
-            let _ = std::fs::remove_file(dest);
-            match std::fs::rename(tmp, dest) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let _ = std::fs::remove_file(tmp);
-                    Err(format!("writing {}: {first}", dest.display()))
-                }
-            }
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(format!("writing {}: {e}", dest.display()))
         }
     }
 }
@@ -1172,6 +1239,7 @@ fn do_export_all(
     files: &[PathBuf],
     zip_path: &Path,
     compress: bool,
+    settings_snapshot: ConvertSettings,
     ev_tx: &mpsc::Sender<Event>,
     cancel: &Mutex<CancelState>,
     run_id: u64,
@@ -1183,24 +1251,38 @@ fn do_export_all(
         emit(ev_tx, Event::Error("no files to export".to_string()));
         return;
     }
-    // Settings snapshot at command receipt. Title/author overrides
-    // from the panel deliberately do NOT apply to batch books.
-    let mut snapshot = state.settings.clone();
+    // Settings snapshot carried in the command (built from the
+    // panel at send time). NOT `state.settings`: that lags the
+    // panel by up to a debounce window (and by the whole save
+    // picker), which silently excluded last-second changes from
+    // every book in the ZIP. Title/author overrides from the panel
+    // deliberately do NOT apply to batch books.
+    let mut snapshot = settings_snapshot;
     snapshot.title_override = None;
     snapshot.author_override = None;
     let prev_path = state.current_path.clone();
     let prev_completed = state.completed.clone();
     let total = files.len();
 
-    let tmp_path = zip_temp_path(zip_path);
-    let tmp_file = match std::fs::File::create(&tmp_path) {
-        Ok(f) => f,
+    // Random O_EXCL temp in the ZIP's parent dir (never a predictable
+    // `File::create` path a pre-planted symlink could redirect). The
+    // NamedTempFile stays alive for the whole batch (its drop deletes
+    // the temp on cancel/failure) and ZipWriter writes through
+    // `as_file_mut()`: `into_file()` would yield Windows'
+    // delete-on-close handle, whose path cannot be renamed afterwards.
+    // `tmp_path` is tracked for the cleanup sites below; `zip_path`
+    // itself is never touched until the successful persist at the end.
+    let zip_dir = zip_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let zip_dir: &Path = zip_dir.unwrap_or_else(|| Path::new("."));
+    let mut tmp_file = match tempfile::NamedTempFile::new_in(zip_dir) {
+        Ok(tmp) => tmp,
         Err(e) => {
-            emit(ev_tx, Event::Error(format!("writing {}: {e}", tmp_path.display())));
+            emit(ev_tx, Event::Error(format!("writing {}: {e}", zip_path.display())));
             return;
         }
     };
-    let mut writer = zip::ZipWriter::new(tmp_file);
+    let tmp_path = tmp_file.path().to_path_buf();
+    let mut writer = zip::ZipWriter::new(tmp_file.as_file_mut());
     let options = zip::write::SimpleFileOptions::default();
     let mut used_names: HashSet<String> = HashSet::new();
     let mut succeeded = 0usize;
@@ -1330,23 +1412,40 @@ fn do_export_all(
         return;
     }
     match writer.finish() {
-        Ok(_) => match rename_into_place(&tmp_path, zip_path) {
-            Ok(()) => {
-                restore_previous_book(state, &prev_path, &prev_completed);
-                emit(
-                    ev_tx,
-                    Event::ExportAllFinished {
-                        zip_path: zip_path.to_path_buf(),
-                        succeeded,
-                        failures,
-                    },
-                );
+        Ok(finished) => {
+            // Sync before persisting (single rename onto zip_path;
+            // persist never deletes a previous ZIP first, and on
+            // failure its drop removes the temp). On sync failure the
+            // temp is removed and any previous ZIP is untouched.
+            let synced = finished.sync_all();
+            match synced {
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    restore_previous_book(state, &prev_path, &prev_completed);
+                    emit(ev_tx, Event::Error(format!("writing {}: {e}", zip_path.display())));
+                }
+                Ok(()) => match tmp_file.persist(zip_path) {
+                    Ok(_) => {
+                        restore_previous_book(state, &prev_path, &prev_completed);
+                        emit(
+                            ev_tx,
+                            Event::ExportAllFinished {
+                                zip_path: zip_path.to_path_buf(),
+                                succeeded,
+                                failures,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        restore_previous_book(state, &prev_path, &prev_completed);
+                        emit(
+                            ev_tx,
+                            Event::Error(format!("writing {}: {}", zip_path.display(), e.error)),
+                        );
+                    }
+                },
             }
-            Err(message) => {
-                restore_previous_book(state, &prev_path, &prev_completed);
-                emit(ev_tx, Event::Error(message));
-            }
-        },
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
             restore_previous_book(state, &prev_path, &prev_completed);
@@ -1386,36 +1485,26 @@ fn restore_previous_book(
     state.clear_book();
 }
 
-static TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Write `bytes` to a unique temporary sibling of `dest`, then rename
-/// it into place so readers never observe a partial file.
+/// Write `bytes` to a random O_EXCL temporary sibling of `dest`,
+/// sync it, then persist it onto `dest` with a single rename so
+/// readers never observe a partial file and a pre-planted
+/// predictable temp name/symlink is never followed. On any error
+/// the temp is removed (drop / failed persist) and a previous
+/// `dest` is NEVER deleted.
 fn write_temp_then_rename(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
     let dir: &Path = dir.unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "book".to_string());
-    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
-
-    std::fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    match std::fs::rename(&tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Some platforms refuse to rename over an existing file;
-            // remove the destination and retry once.
-            let _ = std::fs::remove_file(dest);
-            match std::fs::rename(&tmp, dest) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(format!("writing {}: {first}", dest.display()))
-                }
-            }
-        }
-    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.persist(dest)
+        .map_err(|e| format!("writing {}: {}", dest.display(), e.error))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1490,6 +1579,20 @@ mod tests {
     }
 
     #[test]
+    fn worker_handle_reports_thread_death() {
+        // The app watchdog relies on is_alive(): a thread that
+        // exited (or panicked) must report false, a live one true.
+        let live = WorkerHandle::spawn();
+        assert!(live.is_alive(), "fresh worker must be alive");
+        let dead = WorkerHandle::spawn_exiting_for_test();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dead.is_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!dead.is_alive(), "exited worker thread must report not-alive");
+    }
+
+    #[test]
     fn apply_with_no_book_open_still_ends_with_done() {
         // Regression (critical pairing leak): an Apply that arrives
         // with no engine open must still terminate with exactly one
@@ -1545,6 +1648,7 @@ mod tests {
             files: vec![book],
             zip_path,
             compress: false,
+            settings: ConvertSettings::default(),
         });
         let batch = collect_until_export_all(&w, Duration::from_secs(120));
         assert!(
@@ -2343,6 +2447,93 @@ mod tests {
     }
 
     #[test]
+    fn export_cancelled_before_write_leaves_no_file() {
+        // Single Export must be cancellable (it can sit in the
+        // compress/write phases for seconds on a large book): the
+        // Cancel button sends Command::Cancel, which targets the
+        // Export's run id; the worker honors it before writing and
+        // ends with Error("Export cancelled") — no file left behind.
+        // Deterministic: send() records the cancellation
+        // synchronously, so sending Cancel right after Export (same
+        // thread) guarantees the worker sees it when it dequeues.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.xtc");
+        let w = WorkerHandle::spawn();
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let opened = collect_until_done(&w, Duration::from_secs(60));
+        assert!(
+            opened.iter().any(|e| matches!(e, Event::Page { .. })),
+            "setup: book must convert: {opened:?}"
+        );
+        w.send(Command::Export {
+            path: dest.clone(),
+            title_override: None,
+            author_override: None,
+        });
+        w.send(Command::Cancel);
+        let events = collect_until(&w, Duration::from_secs(30), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Error(m) if m.to_lowercase().contains("cancel"))),
+            "cancelled export must end with a cancel Error: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Exported(_))),
+            "cancelled export must not report success: {events:?}"
+        );
+        assert!(!dest.exists(), "cancelled export must leave no file");
+    }
+
+    #[test]
+    fn export_all_uses_explicit_settings_snapshot_not_stored() {
+        // Regression (stale-settings batch): the batch must convert
+        // with the settings snapshot carried in the command (built
+        // from the panel at send time), NOT the worker's stored
+        // settings — a panel change made inside the debounce window
+        // (or while the save picker is open) must not be silently
+        // excluded from every book in the ZIP. Stored settings here
+        // are 1-bit; the command snapshot demands 2-bit, so entries
+        // must come out .xtch.
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book.epub");
+        std::fs::copy("tests/fixtures/mini.epub", &book).unwrap();
+        let zip_path = dir.path().join("books.zip");
+        let w = WorkerHandle::spawn();
+        // Stored settings: defaults (1-bit), via a bare Apply.
+        w.send(Command::Apply(ConvertSettings::default()));
+        let seeded = collect_until_dones(&w, 1, Duration::from_secs(10));
+        assert_eq!(
+            seeded.iter().filter(|e| matches!(e, Event::Done)).count(),
+            1,
+            "{seeded:?}"
+        );
+        let mut snapshot = ConvertSettings::default();
+        snapshot.quality = Quality::TwoBit;
+        w.send(Command::ExportAll {
+            files: vec![book],
+            zip_path: zip_path.clone(),
+            compress: false,
+            settings: snapshot,
+        });
+        let events = collect_until_export_all(&w, Duration::from_secs(120));
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ExportAllFinished { .. })),
+            "batch must succeed: {events:?}"
+        );
+        let bytes = std::fs::read(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let entry = archive.by_index(0).unwrap();
+        assert!(
+            entry.name().ends_with(".xtch"),
+            "batch must use the command snapshot (2-bit .xtch), got {}",
+            entry.name()
+        );
+    }
+
+    #[test]
     fn export_all_two_books_zip_parseable_and_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.epub");
@@ -2355,6 +2546,7 @@ mod tests {
             files: vec![a, b],
             zip_path: zip_path.clone(),
             compress: false,
+            settings: ConvertSettings::default(),
         });
         let events = collect_until_export_all(&w, Duration::from_secs(120));
         let finished = events.iter().find_map(|e| match e {
@@ -2393,6 +2585,7 @@ mod tests {
             files: vec![good1, bad, good2],
             zip_path: zip_path.clone(),
             compress: false,
+            settings: ConvertSettings::default(),
         });
         let events = collect_until_export_all(&w, Duration::from_secs(120));
         let (succeeded, failures) = events.iter().find_map(|e| match e {
@@ -2416,6 +2609,7 @@ mod tests {
             files: vec![bad],
             zip_path: zip_path.clone(),
             compress: false,
+            settings: ConvertSettings::default(),
         });
         let events = collect_until_export_all(&w, Duration::from_secs(120));
         assert!(events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
@@ -2443,6 +2637,7 @@ mod tests {
             files,
             zip_path: zip_path.clone(),
             compress: false,
+            settings: ConvertSettings::default(),
         });
         w.send(Command::Cancel);
         let events = collect_until_export_all(&w, Duration::from_secs(120));
@@ -2453,5 +2648,155 @@ mod tests {
             .filter(|n| n.contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(windows)]
+    fn try_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(unix)]
+    fn try_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn try_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"))
+    }
+
+    #[test]
+    fn write_temp_then_rename_replaces_existing_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.xtc");
+        std::fs::write(&dest, b"old-good-export").unwrap();
+        write_temp_then_rename(&dest, b"new-export").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-export");
+        assert_eq!(tmp_leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn write_temp_then_rename_failure_preserves_dest_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        // Deterministic failure: dest is an existing non-empty directory,
+        // so rename onto it cannot succeed. Previous "dest" contents must
+        // survive and no temp file may be left behind.
+        let dest = dir.path().join("book.xtc");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"keep-me").unwrap();
+        assert!(write_temp_then_rename(&dest, b"new-export").is_err());
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep-me");
+        assert_eq!(tmp_leftovers(dir.path()), Vec::<String>::new());
+
+        // Second deterministic failure: parent path is a regular file.
+        let dir2 = tempfile::tempdir().unwrap();
+        let blocker = dir2.path().join("blocker");
+        std::fs::write(&blocker, b"blocker-content").unwrap();
+        let dest2 = blocker.join("book.xtc");
+        assert!(write_temp_then_rename(&dest2, b"new-export").is_err());
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"blocker-content");
+        assert_eq!(tmp_leftovers(dir2.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn write_temp_then_rename_ignores_preplanted_predictable_tmp_dirs() {
+        // Pre-planting every plausible legacy temp name as a directory
+        // must not break the export: the temp name must not be the
+        // predictable `.{name}.tmp-{pid}-{counter}`.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.xtc");
+        let pid = std::process::id();
+        for i in 0..64 {
+            std::fs::create_dir(dir.path().join(format!(".book.xtc.tmp-{pid}-{i}"))).unwrap();
+        }
+        write_temp_then_rename(&dest, b"new-export").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-export");
+    }
+
+    #[test]
+    fn write_temp_then_rename_does_not_clobber_preplanted_predictable_tmp_files() {
+        // Pre-planted regular files at every plausible legacy temp name
+        // must be left untouched (the old code truncates+renames one).
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.xtc");
+        let pid = std::process::id();
+        let mut planted = Vec::new();
+        for i in 0..64 {
+            let p = dir.path().join(format!(".book.xtc.tmp-{pid}-{i}"));
+            std::fs::write(&p, format!("planted-{i}")).unwrap();
+            planted.push(p);
+        }
+        write_temp_then_rename(&dest, b"new-export").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-export");
+        for (i, p) in planted.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(p).unwrap_or_default(),
+                format!("planted-{i}").into_bytes(),
+                "pre-planted file {p:?} was clobbered/consumed"
+            );
+        }
+    }
+
+    #[test]
+    fn write_temp_then_rename_does_not_follow_preplanted_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"victim-content").unwrap();
+        let probe = dir.path().join(".probe-link");
+        if let Err(e) = try_symlink(&victim, &probe) {
+            eprintln!(
+                "symlink creation not permitted on this machine ({e}); \
+                 planted-symlink assertions skipped (relied on pre-planted file/dir tests instead)"
+            );
+            return;
+        }
+        let _ = std::fs::remove_file(&probe);
+        let dest = dir.path().join("book.xtc");
+        let pid = std::process::id();
+        for i in 0..64 {
+            let link = dir.path().join(format!(".book.xtc.tmp-{pid}-{i}"));
+            try_symlink(&victim, &link).unwrap();
+        }
+        write_temp_then_rename(&dest, b"new-export").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-content");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-export");
+    }
+
+    #[test]
+    fn rename_into_place_failure_preserves_dest_and_removes_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmpfile");
+        std::fs::write(&tmp, b"zip-bytes").unwrap();
+        let dest = dir.path().join("books.zip");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"keep-me").unwrap();
+        assert!(rename_into_place(&tmp, &dest).is_err());
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep-me");
+        assert!(!tmp.exists(), "temp must be removed on failure");
+    }
+
+    #[test]
+    fn rename_into_place_replaces_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmpfile");
+        std::fs::write(&tmp, b"zip-bytes").unwrap();
+        let dest = dir.path().join("books.zip");
+        std::fs::write(&dest, b"old-zip").unwrap();
+        rename_into_place(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"zip-bytes");
+        assert!(!tmp.exists());
     }
 }

@@ -187,6 +187,17 @@ pub struct App {
     /// `(done, total, file_name)` from the latest
     /// `ExportAllProgress` event, for the bottom bar.
     batch_progress: Option<(usize, usize, String)>,
+    /// Identity staged by `start_open_run` (the new book's display
+    /// name), applied only when that Open run commits at `Done`;
+    /// its presence during a run marks the run as an Open (vs an
+    /// Apply rerun) for discard handling in `handle_done`.
+    pending_file_name: Option<String>,
+    /// Confirm-dialog visibility for destructive panel actions.
+    confirm_clear_all: bool,
+    confirm_reset: bool,
+    /// Loaded-file index whose removal awaits confirmation (only
+    /// removal of the currently open file asks).
+    confirm_remove: Option<usize>,
 }
 
 impl App {
@@ -243,6 +254,10 @@ impl App {
             current_file: None,
             exporting_all: false,
             batch_progress: None,
+            pending_file_name: None,
+            confirm_clear_all: false,
+            confirm_reset: false,
+            confirm_remove: None,
         };
         // Seed handshake: send the settings seed now that the app
         // exists, then consume its bare Done before returning. The
@@ -459,11 +474,20 @@ impl App {
         if since.elapsed() < DEBOUNCE {
             return;
         }
-        self.persist_dirty_since = None;
         let snapshot = self.settings_snapshot();
-        if snapshot != self.persisted {
-            snapshot.save();
+        if snapshot == self.persisted {
+            self.persist_dirty_since = None;
+            return;
+        }
+        if snapshot.save() {
             self.persisted = snapshot;
+            self.persist_dirty_since = None;
+        } else {
+            // Save failed: keep the dirty state (restarting the
+            // debounce so a broken config dir is not hammered every
+            // frame) and leave `persisted` unchanged, so `on_exit`'s
+            // `snapshot != self.persisted` check retries the save.
+            self.persist_dirty_since = Some(Instant::now());
         }
     }
 
@@ -616,10 +640,47 @@ impl App {
                     self.exporting_all = false;
                     self.batch_progress = None;
                     self.status = Some(export_all_status(&zip_path, succeeded, &failures));
+                    if !failures.is_empty() {
+                        // Partial failures also go to the wrapping,
+                        // dismissible error banner — the status line
+                        // alone is easy to miss.
+                        self.error = Some(format!(
+                            "{} book(s) failed: {}",
+                            failures.len(),
+                            failures.join("; ")
+                        ));
+                    }
                 }
                 Event::Done => self.handle_done(),
             }
         }
+    }
+
+    /// Watchdog: if the worker thread died (e.g. a panic), no
+    /// terminal event will ever arrive — clear the stuck in-flight
+    /// state and say so, instead of repainting "converting"
+    /// forever. Idle death needs no action until a send makes
+    /// state in-flight, which the next frame then clears.
+    fn handle_worker_death(&mut self) {
+        if self.worker.is_alive() {
+            return;
+        }
+        if !(self.converting || self.exporting || self.exporting_all) {
+            return;
+        }
+        self.in_flight_runs = 0;
+        self.converting = false;
+        self.exporting = false;
+        self.exporting_all = false;
+        self.progress = None;
+        self.export_phase = None;
+        self.batch_progress = None;
+        self.dirty_since = None;
+        self.status = None;
+        self.error = Some(
+            "Background worker stopped unexpectedly. Restart the app to continue."
+                .to_string(),
+        );
     }
 
     /// Terminal `Done` of an Open/Apply run (also the bare `Done` of
@@ -637,6 +698,14 @@ impl App {
             self.pending_page_count = 0;
             // Commit the run's metadata/TOC with its pages (M4): the
             // three always describe the same conversion.
+            if let Some(name) = self.pending_file_name.take() {
+                // An Open run committing: switch identity now (and
+                // only now) — title/author overrides typed for the
+                // previous book do not carry over, as before.
+                self.file_name = Some(name);
+                self.title_buffer.clear();
+                self.author_buffer.clear();
+            }
             self.metadata = self.pending_metadata.take();
             self.toc = std::mem::take(&mut self.pending_toc);
             // The committed pages' format snapshot: export labels
@@ -648,6 +717,15 @@ impl App {
             // Apply's bare Done, which staged nothing): discard the
             // staged pages and metadata/TOC, keep the previous
             // complete set on screen and exportable.
+            if self.pending_file_name.take().is_some() {
+                // Failed/cancelled OPEN run (never commits): the
+                // worker discarded its previous snapshot when it
+                // opened the new book, so the displayed set is no
+                // longer exportable — clear it to stay in sync.
+                // (Apply rerun failures keep the previous book:
+                // `pending_file_name` is None for those.)
+                self.clear_display_state();
+            }
             if was_pending {
                 // The preview may have live-swapped to a pending page
                 // (see `preview_page_bytes`); bump the version so the
@@ -686,7 +764,12 @@ impl App {
                 .collect()
         });
         let epubs = epubs_from_drop(&paths);
-        if !epubs.is_empty() {
+        if epubs.is_empty() {
+            if !paths.is_empty() {
+                // Visible feedback instead of a silent no-op.
+                self.status = Some("Dropped files ignored: no .epub files".to_string());
+            }
+        } else {
             self.add_files(&epubs);
         }
     }
@@ -710,20 +793,33 @@ impl App {
 
     /// Append `paths` to the loaded-file list (deduplicated by
     /// path). If no book is current, the first newly appended file
-    /// becomes current and opens (through `start_open_run`, gated
-    /// by `can_open`); if a book is already current, appended files
-    /// simply join the list without switching.
+    /// becomes current and opens (through `start_open_run`); if a
+    /// book is already current, appended files simply join the
+    /// list without switching. While a run/batch is in flight
+    /// (`can_open` false) nothing is marked current and nothing
+    /// opens — marking current without opening would wedge the
+    /// row (clicking it is a no-op as "already current"; see the
+    /// `add_files_while_busy_...` regression test). The file can
+    /// then be opened by clicking its row once idle.
     fn add_files(&mut self, paths: &[std::path::PathBuf]) {
         let added = add_files_dedup(&mut self.loaded_files, paths);
-        if added.is_empty() || self.current_file.is_some() {
+        if self.current_file.is_some() || !self.can_open() {
             return;
         }
-        let first = added[0].clone();
-        if let Some(pos) = self.loaded_files.iter().position(|p| *p == first) {
+        // Open the first newly appended file; if every picked path
+        // was already listed, (re-)open the first picked one that
+        // is in the list (recovery from a busy drop, or re-picking
+        // the file that is listed but not current).
+        let target = added.first().cloned().or_else(|| {
+            paths
+                .iter()
+                .find(|p| self.loaded_files.contains(p))
+                .cloned()
+        });
+        let Some(target) = target else { return };
+        if let Some(pos) = self.loaded_files.iter().position(|p| *p == target) {
             self.current_file = Some(pos);
-            if self.can_open() {
-                self.start_open_run(first);
-            }
+            self.start_open_run(target);
         }
     }
 
@@ -788,6 +884,7 @@ impl App {
         self.metadata = None;
         self.pending_toc.clear();
         self.pending_metadata = None;
+        self.pending_file_name = None;
         self.file_name = None;
         self.title_buffer.clear();
         self.author_buffer.clear();
@@ -811,29 +908,32 @@ impl App {
         if let Some(pos) = self.loaded_files.iter().position(|p| *p == path) {
             self.current_file = Some(pos);
         }
-        self.file_name = Some(
+        // Stage the new identity; do NOT switch the display yet.
+        // The previous book's pages/metadata/TOC/file name stay on
+        // screen (export is gated by the in-flight count) until
+        // this run's Done commits the new set atomically — a slow
+        // or failing open must not destroy the good preview before
+        // validation. The worker discards its old snapshot when it
+        // opens the new book, so a FAILED open clears the display
+        // at Done instead (see `handle_done`), keeping screen and
+        // exportable state in sync. `pending_file_name` marks "an
+        // Open run is deciding the identity".
+        self.pending_file_name = Some(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string()),
         );
         // A new book starts at page 1 (unlike Apply `Opened` refreshes).
-        self.pages.clear();
         self.pending_pages.clear();
         self.pending_page_count = 0;
         self.page_count = 0;
-        self.toc.clear();
-        self.metadata = None;
         self.pending_toc.clear();
         self.pending_metadata = None;
-        self.title_buffer.clear();
-        self.author_buffer.clear();
         self.current_page = 0;
         self.progress = None;
         self.error = None;
         self.status = None;
         self.run_error = false;
-        self.book_open = false;
-        self.completed_quality = None;
         self.preview_texture = None;
         self.texture_page = None;
         self.failed_texture = None;
@@ -888,10 +988,12 @@ impl App {
 
     /// "Export All (.zip)": pick the ZIP destination (default
     /// `books.zip`) and send the batch. The worker converts every
-    /// loaded file quietly with the settings snapshot at receipt;
-    /// panel title/author overrides deliberately do NOT apply to
-    /// batch books (each keeps its own metadata). `compress`
-    /// rides along so entries wrap as XTCZ when set.
+    /// loaded file quietly with the settings snapshot built from
+    /// the panel NOW (carried in the command), so a change still
+    /// inside the debounce window is included; panel title/author
+    /// overrides deliberately do NOT apply to batch books (each
+    /// keeps its own metadata). `compress` rides along so entries
+    /// wrap as XTCZ when set.
     fn export_all_dialog(&mut self) {
         if !self.can_export_all() {
             return;
@@ -909,6 +1011,7 @@ impl App {
             files: self.loaded_files.clone(),
             zip_path: path,
             compress: self.compress,
+            settings: self.build_settings(),
         });
     }
 
@@ -1077,17 +1180,25 @@ impl App {
                 // Disabled while a run is in flight (I1a): opening
                 // another book mid-run would queue it behind (and
                 // supersede) the run whose snapshot is on screen.
-                if ui
-                    .add_enabled(self.can_open(), egui::Button::new("Open EPUB…"))
-                    .clicked()
-                {
+                let open_resp =
+                    ui.add_enabled(self.can_open(), egui::Button::new("Open EPUB…"));
+                if !self.can_open() {
+                    open_resp.clone().on_disabled_hover_text(
+                        "Wait for the current conversion or export to finish",
+                    );
+                }
+                if open_resp.clicked() {
                     self.open_book_dialog();
                 }
-                let name = self
+                let name_full = self
                     .file_name
                     .clone()
                     .unwrap_or_else(|| "No file opened".to_string());
-                ui.label(name);
+                // Elided (full name on hover): a long Z-Library
+                // filename must not push Device/Quality/Export
+                // off-screen at minimum window widths.
+                let name = elide_filename(&name_full, 36);
+                ui.label(name).on_hover_text(name_full);
 
                 ui.separator();
 
@@ -1135,16 +1246,24 @@ impl App {
                 // Exportable only with a completed snapshot whose
                 // quality can label the file, and only with no run
                 // in flight (see `can_export`).
-                if ui
-                    .add_enabled(self.can_export(), egui::Button::new("Export…"))
-                    .clicked()
-                {
+                let export_resp =
+                    ui.add_enabled(self.can_export(), egui::Button::new("Export…"));
+                if !self.can_export() {
+                    export_resp.clone().on_disabled_hover_text(
+                        "Open a book and let it finish rendering first",
+                    );
+                }
+                if export_resp.clicked() {
                     self.export_dialog();
                 }
-                if ui
-                    .add_enabled(self.can_export_page(), egui::Button::new("Export Page"))
-                    .clicked()
-                {
+                let export_page_resp =
+                    ui.add_enabled(self.can_export_page(), egui::Button::new("Export Page"));
+                if !self.can_export_page() {
+                    export_page_resp.clone().on_disabled_hover_text(
+                        "Open a book and let it finish rendering first",
+                    );
+                }
+                if export_page_resp.clicked() {
                     self.export_page_dialog();
                 }
                 if self.exporting {
@@ -1154,7 +1273,14 @@ impl App {
 
             if let Some(error) = self.error.clone() {
                 ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::RED, error);
+                    // Wrapped (not one clipped line): long worker
+                    // errors / batch failure lists stay readable.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(error).color(egui::Color32::RED),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
                     if ui.small_button("Dismiss").clicked() {
                         self.error = None;
                     }
@@ -1202,6 +1328,7 @@ impl App {
                         .collect();
                     let mut switch_to: Option<usize> = None;
                     let mut remove_idx: Option<usize> = None;
+                    let mut confirm_remove: Option<usize> = None;
                     let mut clear_all = false;
                     let mut export_all = false;
                     if rows.is_empty() {
@@ -1215,8 +1342,18 @@ impl App {
                                     if resp.clicked() && !is_current {
                                         switch_to = Some(*i);
                                     }
-                                    if ui.small_button("×").clicked() {
-                                        remove_idx = Some(*i);
+                                    let remove_resp = ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove from list");
+                                    if remove_resp.clicked() {
+                                        if *is_current {
+                                            // Removing the open book
+                                            // is destructive: confirm
+                                            // first (see modal below).
+                                            confirm_remove = Some(*i);
+                                        } else {
+                                            remove_idx = Some(*i);
+                                        }
                                     }
                                 });
                             });
@@ -1230,10 +1367,16 @@ impl App {
                         // Batch-export every loaded file to one ZIP
                         // (quiet conversions; per-book failures are
                         // reported in the finished status).
-                        if ui
-                            .add_enabled(can_batch, egui::Button::new("Export All (.zip)"))
-                            .clicked()
-                        {
+                        let export_all_resp = ui.add_enabled(
+                            can_batch,
+                            egui::Button::new("Export All (.zip)"),
+                        );
+                        if !can_batch {
+                            export_all_resp.clone().on_disabled_hover_text(
+                                "Load at least one EPUB and finish the current conversion first",
+                            );
+                        }
+                        if export_all_resp.clicked() {
                             export_all = true;
                         }
                     }
@@ -1243,8 +1386,13 @@ impl App {
                     if let Some(i) = remove_idx {
                         self.remove_loaded_file(i);
                     }
+                    if let Some(i) = confirm_remove {
+                        self.confirm_remove = Some(i);
+                    }
                     if clear_all {
-                        self.clear_loaded_files();
+                        // Destructive: arm the confirm dialog
+                        // instead of clearing immediately.
+                        self.confirm_clear_all = true;
                     }
                     if export_all {
                         self.export_all_dialog();
@@ -1391,13 +1539,16 @@ impl App {
 
                     // Margin 0..40 (only applied when ignoring doc margins).
                     let mut margin = f32::from(self.settings.typography.margin);
-                    if ui
-                        .add_enabled(
-                            self.settings.typography.ignore_doc_margins,
-                            egui::Slider::new(&mut margin, 0.0..=40.0).text("Margin"),
-                        )
-                        .changed()
-                    {
+                    let margin_resp = ui.add_enabled(
+                        self.settings.typography.ignore_doc_margins,
+                        egui::Slider::new(&mut margin, 0.0..=40.0).text("Margin"),
+                    );
+                    if !self.settings.typography.ignore_doc_margins {
+                        margin_resp.clone().on_disabled_hover_text(
+                            "Enable “Ignore document margins” above to set the page margin",
+                        );
+                    }
+                    if margin_resp.changed() {
                         self.settings.typography.margin = margin.round() as u16;
                         self.mark_dirty();
                     }
@@ -1482,6 +1633,12 @@ impl App {
                                 }
                             });
                     });
+                    if !dict_active {
+                        ui.label(
+                            egui::RichText::new("Language applies only in Dictionary mode")
+                                .weak(),
+                        );
+                    }
                     if self.settings.typography.hyph_language_override != before_lang {
                         self.mark_dirty();
                     }
@@ -1537,7 +1694,10 @@ impl App {
                     // Export-only option (no rerun needed): handled at
                     // export time, so it deliberately does not mark dirty
                     // (but it is persisted like everything else).
-                    if ui.checkbox(&mut self.compress, "Compress (XTCZ)").changed() {
+                    if ui
+                        .checkbox(&mut self.compress, "Compress (XTCZ, needs firmware ≥ 5.1.6)")
+                        .changed()
+                    {
                         self.mark_persist_dirty();
                     }
 
@@ -1612,12 +1772,13 @@ impl App {
                     }
 
                     if ui.button("Reset settings").clicked() {
-                        self.reset_settings(ui.ctx());
+                        // Destructive: arm the confirm dialog.
+                        self.confirm_reset = true;
                     }
 
                     if let Some(meta) = &self.metadata {
-                        ui.label(format!("Book: {} — {}", meta.title, meta.author))
-                            .on_hover_text("Metadata read from the EPUB");
+                        let full = format!("Book: {} — {}", meta.title, meta.author);
+                        ui.label(elide_filename(&full, 36)).on_hover_text(full);
                     }
                     let title_hint = self
                         .metadata
@@ -1662,7 +1823,13 @@ impl App {
                                     let label = format!("{} (p. {})", title, start_page);
                                     ui.horizontal(|ui| {
                                         ui.add_space(toc_indent(*depth));
-                                        if ui.selectable_label(false, label).clicked()
+                                        // Elided (full text on hover):
+                                        // long chapter titles must not
+                                        // force the panel wider.
+                                        let resp =
+                                            ui.selectable_label(false, elide_filename(&label, 34));
+                                        resp.clone().on_hover_text(label.as_str());
+                                        if resp.clicked()
                                             && *start_page > 0
                                             && *start_page <= count.max(1)
                                         {
@@ -1677,6 +1844,68 @@ impl App {
                     }
                 });
             });
+
+        // Confirm dialogs for destructive panel actions. The
+        // buttons above only arm the flags; nothing destructive
+        // happens until confirmed here.
+        if show_confirm_modal(
+            ctx,
+            &mut self.confirm_clear_all,
+            "Clear all files?",
+            "Remove every loaded file from the list? The EPUB files on disk are not deleted.",
+            "Clear all",
+        ) {
+            self.clear_loaded_files();
+        }
+        if show_confirm_modal(
+            ctx,
+            &mut self.confirm_reset,
+            "Reset settings?",
+            "Restore all settings to defaults (window size included)? Your current settings will be lost.",
+            "Reset settings",
+        ) {
+            self.reset_settings(ctx);
+        }
+        if let Some(idx) = self.confirm_remove {
+            let name = self
+                .loaded_files
+                .get(idx)
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .unwrap_or_default();
+            let body = format!(
+                "Remove “{}” from the list? It is currently open and will be closed.",
+                elide_filename(&name, 40)
+            );
+            let mut open = true;
+            if show_confirm_modal(ctx, &mut open, "Remove this file?", &body, "Remove") {
+                self.remove_loaded_file(idx);
+            }
+            if !open {
+                self.confirm_remove = None;
+            }
+        }
+    }
+
+    /// Submit the bottom-bar numeric page jump: valid input jumps
+    /// (1-based, clamped by `parse_page_jump`); invalid non-empty
+    /// input surfaces an error instead of being silently cleared.
+    fn submit_page_jump(&mut self, count: usize) {
+        match parse_page_jump(&self.page_input, count) {
+            Some(page) => self.goto_page(page),
+            None => {
+                let shown = self.page_input.trim();
+                if !shown.is_empty() {
+                    self.error = Some(format!(
+                        "Invalid page number \"{shown}\" — enter a page between 1 and {count}"
+                    ));
+                }
+            }
+        }
+        self.page_input.clear();
     }
 
     fn bottom_bar(&mut self, ctx: &egui::Context) {
@@ -1685,13 +1914,12 @@ impl App {
                 let count = self.display_page_count();
                 let has_pages = count > 0;
 
-                if ui
-                    .add_enabled(
-                        has_pages && self.current_page > 0,
-                        egui::Button::new("◀ Prev"),
-                    )
-                    .clicked()
-                {
+                let prev_resp = ui.add_enabled(
+                    has_pages && self.current_page > 0,
+                    egui::Button::new("◀ Prev"),
+                );
+                prev_resp.clone().on_hover_text("Previous page (← key)");
+                if prev_resp.clicked() {
                     self.goto_page(self.current_page.saturating_sub(1));
                 }
 
@@ -1722,19 +1950,15 @@ impl App {
                 let enter_pressed = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
                 let go_clicked = ui.add_enabled(has_pages, egui::Button::new("Go")).clicked();
                 if (jump_response.lost_focus() && enter_pressed) || go_clicked {
-                    if let Some(page) = parse_page_jump(&self.page_input, count) {
-                        self.goto_page(page);
-                    }
-                    self.page_input.clear();
+                    self.submit_page_jump(count);
                 }
 
-                if ui
-                    .add_enabled(
-                        has_pages && self.current_page + 1 < count,
-                        egui::Button::new("Next ▶"),
-                    )
-                    .clicked()
-                {
+                let next_resp = ui.add_enabled(
+                    has_pages && self.current_page + 1 < count,
+                    egui::Button::new("Next ▶"),
+                );
+                next_resp.clone().on_hover_text("Next page (→ key)");
+                if next_resp.clicked() {
                     self.goto_page(self.current_page.saturating_add(1));
                 }
 
@@ -1799,8 +2023,21 @@ impl App {
                         egui::ProgressBar::new(0.0)
                             .desired_width(180.0),
                     );
+                    if ui.button("Cancel").clicked() {
+                        // Targets the single Export run (worker
+                        // generation semantics): honored before the
+                        // compress/write phases, ends with
+                        // Error("Export cancelled") which clears
+                        // `exporting` and shows the banner. No file
+                        // is left behind.
+                        self.worker.send(Command::Cancel);
+                    }
                 } else if let Some(status) = &self.status {
-                    ui.label(status.clone());
+                    // Elided (full text on hover): saved paths and
+                    // failure lists can be very long and must not
+                    // squeeze the page controls off-screen.
+                    let full = status.clone();
+                    ui.label(elide_filename(&full, 70)).on_hover_text(full);
                 }
             });
         });
@@ -1878,6 +2115,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ctx);
         self.handle_events();
+        self.handle_worker_death();
         self.handle_keyboard(ctx);
 
         self.top_bar(ctx);
@@ -1979,6 +2217,45 @@ fn parse_page_jump(text: &str, page_count: usize) -> Option<usize> {
 /// nested-TOC rendering.
 fn toc_indent(depth: u8) -> f32 {
     12.0 + f32::from(depth) * 15.0
+}
+
+/// Modal confirm dialog: renders only while `open` is true;
+/// returns true exactly once when the confirm button is clicked
+/// (and clears `open` on either button).
+fn show_confirm_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+) -> bool {
+    if !*open {
+        return false;
+    }
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(body);
+            ui.horizontal(|ui| {
+                if ui.button(confirm_label).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed {
+        *open = false;
+        return true;
+    }
+    if cancelled {
+        *open = false;
+    }
+    false
 }
 
 /// Elide a filename to at most `max_chars` characters (counted in
@@ -2259,6 +2536,101 @@ mod tests {
     }
 
     #[test]
+    fn worker_death_clears_stuck_converting_state() {
+        // Watchdog: if the worker thread died, in-flight state must
+        // be cleared with an explanation instead of repainting
+        // "converting" forever until restart.
+        let mut app = App::new();
+        app.worker = WorkerHandle::spawn_exiting_for_test();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.worker.is_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.worker.is_alive(), "test worker must have exited");
+        app.note_run_started();
+        app.exporting = true;
+        assert!(app.converting && app.in_flight_runs == 1);
+        app.handle_worker_death();
+        assert!(!app.converting, "converting must clear on worker death");
+        assert_eq!(app.in_flight_runs, 0);
+        assert!(!app.exporting);
+        let error = app.error.clone().expect("death must surface an error");
+        assert!(error.contains("worker stopped"), "error: {error}");
+    }
+
+    #[test]
+    fn failed_open_does_not_destroy_display_until_outcome_known() {
+        // Switching to a corrupt/missing file must not wipe the
+        // good book's preview before the worker has even tried:
+        // identity (file name, title/author overrides, pages,
+        // metadata, TOC) switches only when the run's Done commits
+        // it. On failure the display clears at Done (the worker
+        // discarded its old snapshot when opening) — never before.
+        let mut app = App::new();
+        app.pages = vec![b"XTG\0old".to_vec()];
+        app.metadata = Some(BookMetadata {
+            title: "Old Title".to_string(),
+            author: "Old Author".to_string(),
+            language: "en".to_string(),
+        });
+        app.toc = vec![TocChapter {
+            title: "Old Chapter".to_string(),
+            start_page: 1,
+            depth: 0,
+        }];
+        app.file_name = Some("old.epub".to_string());
+        app.title_buffer = "Old Override".to_string();
+        app.completed_quality = Some(Quality::OneBit);
+        app.book_open = true;
+
+        app.start_open_run(PathBuf::from("tests/fixtures/does-not-exist.epub"));
+        // Still in flight: the old book must remain fully displayed.
+        assert_eq!(app.pages, vec![b"XTG\0old".to_vec()], "pages survive until outcome");
+        assert_eq!(
+            app.metadata.as_ref().unwrap().title,
+            "Old Title",
+            "metadata survives until outcome"
+        );
+        assert_eq!(app.file_name.as_deref(), Some("old.epub"));
+        assert_eq!(app.title_buffer, "Old Override");
+
+        // Let the failed open finish: display clears to match the
+        // worker (which discarded its snapshot), export refused.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0);
+        assert!(app.pages.is_empty(), "failed open clears display at Done");
+        assert!(app.metadata.is_none());
+        assert_eq!(app.file_name, None);
+        assert!(!app.book_open);
+        assert!(!app.can_export());
+    }
+
+    #[test]
+    fn page_jump_submit_reports_invalid_input() {
+        // Invalid jump text must produce visible feedback instead
+        // of being silently cleared.
+        let mut app = App::new();
+        app.pages = vec![Vec::new(); 10];
+        app.current_page = 0;
+        app.page_input = "abc".to_string();
+        app.submit_page_jump(10);
+        assert_eq!(app.current_page, 0, "invalid jump must not move");
+        let error = app.error.clone().expect("invalid jump must surface an error");
+        assert!(error.contains("abc"), "error names the bad input: {error}");
+        assert!(app.page_input.is_empty(), "input clears after submit");
+
+        app.error = None;
+        app.page_input = "3".to_string();
+        app.submit_page_jump(10);
+        assert_eq!(app.current_page, 2, "valid jump is 1-based");
+        assert!(app.error.is_none());
+    }
+
+    #[test]
     fn apply_is_counted_even_with_no_book_open() {
         // Regression (critical pairing leak): the app must count
         // EVERY Apply it sends. Gating the count on
@@ -2499,6 +2871,37 @@ mod tests {
     }
 
     #[test]
+    fn add_files_while_busy_does_not_mark_current_without_opening() {
+        // Regression (busy-drop dead end): dropping files while a
+        // run/batch is in flight must not mark the first file
+        // current without opening it — the row then looks selected
+        // but clicking it is a no-op (already "current").
+        let mut app = App::new();
+        let mini = PathBuf::from("tests/fixtures/mini.epub");
+        app.note_run_started(); // simulate an in-flight run/batch
+        assert!(!app.can_open());
+        app.add_files(&[mini.clone()]);
+        assert_eq!(app.loaded_files, vec![mini.clone()]);
+        assert_eq!(
+            app.current_file, None,
+            "must not mark current unless actually opening the file"
+        );
+        assert_eq!(app.in_flight_runs, 1, "busy add must not start a new run");
+
+        // Recovery: once idle, switching to the row opens it.
+        app.note_run_done();
+        app.switch_to_file(0);
+        assert_eq!(app.current_file, Some(0));
+        assert_eq!(app.in_flight_runs, 1, "switch after busy must start the open");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.pages.is_empty());
+    }
+
+    #[test]
     fn export_all_gating_rules() {
         let mut app = App::new();
         assert!(!app.can_export_all(), "no files loaded -> refused");
@@ -2546,6 +2949,7 @@ mod tests {
             ],
             zip_path: zip_path.clone(),
             compress: false,
+            settings: ConvertSettings::default(),
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while app.exporting_all && std::time::Instant::now() < deadline {
