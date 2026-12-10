@@ -3,7 +3,6 @@
 
 use crate::worker::{Quality, TocChapter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Replace `<>:"/\|?*` and control chars with `_`, trim trailing
 /// dots/spaces, and fall back to `"book"` when nothing remains.
@@ -62,38 +61,27 @@ pub fn page_export_filename(page_index: usize, quality: Quality) -> String {
     )
 }
 
-static PAGE_TMP_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Write one encoded page's bytes to `dest` via a unique temporary
-/// sibling + rename (the same discipline as whole-book export), so
-/// readers never observe a partial file. Bytes pass through
-/// unchanged: what is written is exactly the displayed page's
-/// XTG/XTH encoding, header included.
+/// Write one encoded page's bytes to `dest` via a random O_EXCL
+/// temporary sibling + single rename (the same discipline as
+/// whole-book export), so readers never observe a partial file and
+/// a pre-planted predictable temp name/symlink is never followed.
+/// On any error the temp is removed and a previous `dest` is never
+/// deleted. Bytes pass through unchanged: what is written is exactly
+/// the displayed page's XTG/XTH encoding, header included.
 pub fn write_page_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
     let dir: &Path = dir.unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "page".to_string());
-    let unique = PAGE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    match std::fs::rename(&tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Some platforms refuse to rename over an existing file;
-            // remove the destination and retry once.
-            let _ = std::fs::remove_file(dest);
-            match std::fs::rename(&tmp, dest) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(format!("writing {}: {first}", dest.display()))
-                }
-            }
-        }
-    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    tmp.persist(dest)
+        .map_err(|e| format!("writing {}: {}", dest.display(), e.error))?;
+    Ok(())
 }
 
 /// Reject exporting a book with no pages.
@@ -270,6 +258,73 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["page_1.xtg".to_string()]);
+    }
+
+    fn page_tmp_leftovers(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn page_file_replaces_existing_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("page_1.xtg");
+        std::fs::write(&dest, b"old-page").unwrap();
+        write_page_file(&dest, b"new-page").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-page");
+        assert_eq!(page_tmp_leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn page_file_failure_preserves_dest_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("page_1.xtg");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"keep-me").unwrap();
+        assert!(write_page_file(&dest, b"new-page").is_err());
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep-me");
+        assert_eq!(page_tmp_leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn page_file_ignores_preplanted_predictable_tmp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("page_1.xtg");
+        let pid = std::process::id();
+        for i in 0..64 {
+            std::fs::create_dir(dir.path().join(format!(".page_1.xtg.tmp-{pid}-{i}"))).unwrap();
+        }
+        write_page_file(&dest, b"new-page").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-page");
+    }
+
+    #[test]
+    fn page_file_does_not_clobber_preplanted_predictable_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("page_1.xtg");
+        let pid = std::process::id();
+        let mut planted = Vec::new();
+        for i in 0..64 {
+            let p = dir.path().join(format!(".page_1.xtg.tmp-{pid}-{i}"));
+            std::fs::write(&p, format!("planted-{i}")).unwrap();
+            planted.push(p);
+        }
+        write_page_file(&dest, b"new-page").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-page");
+        for (i, p) in planted.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(p).unwrap_or_default(),
+                format!("planted-{i}").into_bytes(),
+                "pre-planted file {p:?} was clobbered/consumed"
+            );
+        }
     }
 
     #[test]

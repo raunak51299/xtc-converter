@@ -18,7 +18,12 @@ use crate::worker::{ConvertSettings, Quality};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counter for unique settings temp-file names (see `save_to`).
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A user-uploaded custom font: its parsed family name (display and
 /// the face name handed to crengine) and the file name it was copied
@@ -261,32 +266,87 @@ impl Settings {
         }
     }
 
-    /// Persist these settings as JSON (best-effort: failures are
-    /// logged to stderr, never panic).
-    pub fn save(&self) {
+    /// Persist these settings as JSON to the config dir
+    /// (best-effort: failures are logged to stderr by `save_to`,
+    /// never panic). Returns `true` iff the settings were persisted,
+    /// so callers can keep their dirty/persisted bookkeeping honest
+    /// on failure instead of assuming success.
+    pub fn save(&self) -> bool {
         let Some(path) = Self::config_path() else {
-            return;
+            return false;
         };
-        self.save_to(&path);
+        self.save_to(&path).is_ok()
     }
 
-    /// Write these settings to `path` (creating parent dirs);
-    /// split out for testing against a temporary file.
-    fn save_to(&self, path: &std::path::Path) {
+    /// Atomically write these settings to `path` (creating parent
+    /// dirs); split out for testing against a temporary file.
+    ///
+    /// The serialized JSON goes to a unique temp sibling
+    /// (`<file_name>.tmp-<pid>-<counter>`, created with
+    /// `create_new`), is flushed with `write_all` + `sync_all`, and
+    /// is then renamed over `path` in a single attempt (std's
+    /// `rename` replaces an existing file on Windows). On any error
+    /// the temp is removed, the error is logged and returned, and
+    /// any existing file at `path` is left untouched — a crash
+    /// mid-write can leave a stale temp behind, but never a torn
+    /// settings file that the next load would silently reset.
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let result = (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
             let text =
                 serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-            std::fs::write(path, text)
+            let parent_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "settings.json".to_string());
+            // `create_new` + pid/counter suffix: never clobbers
+            // another (concurrent or crashed) save's temp.
+            let (temp_path, mut temp_file) = loop {
+                let n = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let candidate =
+                    parent_dir.join(format!("{file_name}.tmp-{}-{n}", std::process::id()));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => break (candidate, file),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if let Err(e) = temp_file
+                .write_all(text.as_bytes())
+                .and_then(|()| temp_file.sync_all())
+            {
+                drop(temp_file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
+            }
+            // Close before rename: an open handle can block the
+            // rename/replace on Windows.
+            drop(temp_file);
+            if let Err(e) = std::fs::rename(&temp_path, path) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
+            }
+            Ok(())
         })();
-        if let Err(e) = result {
+        if let Err(e) = &result {
             eprintln!(
                 "warning: failed to save settings to {}: {e}",
                 path.display()
             );
         }
+        result
     }
 
     /// Map onto the worker's conversion settings (title/author
@@ -535,11 +595,77 @@ mod tests {
             window_width: 800.0,
             ..Settings::default()
         };
-        s.save_to(&path);
+        s.save_to(&path).unwrap();
         assert!(path.exists());
         assert_eq!(Settings::load_from(&path), s);
         // Missing/corrupt files fall back to defaults.
         assert_eq!(Settings::load_from(&dir.path().join("nope.json")), Settings::default());
+    }
+
+    fn temp_leftovers(parent: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".tmp-"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_to_replaces_existing_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let v1 = Settings {
+            quality: "one_bit".to_string(),
+            ..Settings::default()
+        };
+        let ok: bool = v1.save_to(&path).is_ok();
+        assert!(ok);
+        assert_eq!(Settings::load_from(&path), v1);
+        let v2 = Settings {
+            quality: "two_bit".to_string(),
+            compress: true,
+            ..Settings::default()
+        };
+        v2.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), v2);
+        let leftovers = temp_leftovers(dir.path());
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_to_failure_preserves_existing_directory_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("settings.json");
+        std::fs::create_dir(&dest).unwrap();
+        let result = Settings::default().save_to(&dest);
+        assert!(result.is_err(), "saving onto a directory must fail: {result:?}");
+        assert!(dest.is_dir());
+        let leftovers = temp_leftovers(dir.path());
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_returns_bool_signature_and_save_to_success_is_ok() {
+        // No seam exists to redirect `config_path()` (it resolves the
+        // real user config dir), so do not call `save()` here — that
+        // would overwrite the developer's real settings.json. This
+        // function-pointer assertion pins `save() -> bool` at compile
+        // time without touching disk; the boolean success path is
+        // asserted through `save_to` on a path we control.
+        let save_fn: fn(&Settings) -> bool = Settings::save;
+        let _ = save_fn;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let ok: bool = Settings::default().save_to(&path).is_ok();
+        assert!(ok);
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let leftovers = temp_leftovers(dir.path());
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
     }
 
     #[test]
