@@ -1692,11 +1692,15 @@ impl App {
 
                     // Export-only option (no rerun needed): handled at
                     // export time, so it deliberately does not mark dirty
-                    // (but it is persisted like everything else).
-                    if ui
-                        .checkbox(&mut self.compress, "Compress (XTCZ, needs firmware ≥ 5.1.6)")
-                        .changed()
-                    {
+                    // (but it is persisted like everything else). XTCZ is
+                    // stock-firmware only: CrossPoint reads .xtc/.xtch
+                    // but has no XTZ4/LZ4 support — hence label + hover.
+                    let compress_resp = ui
+                        .checkbox(&mut self.compress, "Compress (XTCZ, stock fw only)")
+                        .on_hover_text(
+                            "CrossPoint cannot read .xtcz files — this is for stock Xteink firmware 5.1.6+ only. Leave off for CrossPoint.",
+                        );
+                    if compress_resp.changed() {
                         self.mark_persist_dirty();
                     }
 

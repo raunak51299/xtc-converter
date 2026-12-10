@@ -1,6 +1,6 @@
 # xtc-converter
 
-Local desktop converter: **EPUB → XTC / XTCH / XTCZ** for Xteink e-readers (X4, X3), with a preview that shows the exact exported pages. Native Rust + egui, no browser involved.
+Local desktop converter: **EPUB → XTC / XTCH** for Xteink e-readers (X4, X3) made specially for **CrossPoint firmware**, with a preview that shows the exact exported pages. Native Rust + egui, no browser involved. (Optional `.xtcz` output is for stock firmware only — CrossPoint cannot read it.)
 
 <img src="docs/screenshot.png" alt="xtc-converter UI showing a book cover preview" width="960">
 
@@ -12,7 +12,7 @@ Local desktop converter: **EPUB → XTC / XTCH / XTCZ** for Xteink e-readers (X4
 ## Features
 
 - Devices: Xteink X4 (480×800), X3 (528×792); portrait/landscape orientations
-- Output: 1-bit `.xtc`, 2-bit (4-gray) `.xtch`, optional LZ4 `.xtcz` (firmware 5.1.6+)
+- Output: 1-bit `.xtc`, 2-bit (4-gray) `.xtch` — both read natively by CrossPoint; optional LZ4 `.xtcz` for **stock firmware 5.1.6+ only (CrossPoint does not support it — leave Compress off)**
 - Typography: font (Default/EPUB or bundled/custom TTF), size, weight, line/word spacing, alignment, margins, hyphenation (dictionary/algorithmic/off + language)
 - Images: dithering (rect-aware, strength slider), dark-mode invert
 - Chapters from the EPUB TOC; editable title/author; settings persist between runs
@@ -45,7 +45,7 @@ The static crengine archive still links MSYS2 shared DLLs at runtime — copy th
 
 - **XTG** `.xtg` — 1-bit page image · **XTH** `.xth` — 2-bit page image (high plane first, non-linear gray LUT)
 - **XTC** `.xtc` / **XTCH** `.xtch` — container of XTG/XTH pages, little-endian, version `0x0100`
-- **XTCZ** `.xtcz` — XTC/XTCH wrapped in LZ4 blocks (`XTZ4`, 4096-byte blocks)
+- **XTCZ** `.xtcz` — XTC/XTCH wrapped in LZ4 blocks (`XTZ4`, 4096-byte blocks); **stock firmware 5.1.6+ only — CrossPoint reads `.xtc`/`.xtch` but has no XTCZ support**
 
 ## License
 
