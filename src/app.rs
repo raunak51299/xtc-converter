@@ -775,8 +775,10 @@ impl App {
 
     /// Decode and upload the current page's texture when it changed.
     /// The page bytes are the exact encoded XTG/XTH bytes from the
-    /// worker; `load_texture` with `TextureOptions::NEAREST` gives
-    /// nearest-neighbour preview scaling.
+    /// worker; `TextureOptions::LINEAR` gives smooth preview scaling
+    /// like a browser (nearest-neighbour made strokes look thin/broken
+    /// at non-1:1 display sizes, unlike the device's native-res panel).
+    /// Display filtering only — exported bytes are unchanged.
     fn ensure_preview_texture(&mut self, ctx: &egui::Context) {
         // `preview_page_bytes` already filters empty staged slots (a
         // first-open page not rendered yet) to `None`; during a rerun
@@ -813,13 +815,13 @@ impl App {
                     .is_some_and(|t| t.size() == image.size);
                 if reusable {
                     if let Some(texture) = &mut self.preview_texture {
-                        texture.set(image, egui::TextureOptions::NEAREST);
+                        texture.set(image, egui::TextureOptions::LINEAR);
                     }
                 } else {
                     self.preview_texture = Some(ctx.load_texture(
                         "page-preview",
                         image,
-                        egui::TextureOptions::NEAREST,
+                        egui::TextureOptions::LINEAR,
                     ));
                 }
             }
